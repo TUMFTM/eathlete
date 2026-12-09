@@ -1,0 +1,4 @@
+Klimafreundliche Nutzfahrzeuge vehicle database, filtered to tractor units
+https://www.klimafreundliche-nutzfahrzeuge.de/fahrzeugdatenbank/?_sft_fahrzeugtyp=sattelzugmaschine
+
+This source URL is embedded in truck_data.xlsx.

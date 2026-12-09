@@ -1,0 +1,4 @@
+Kraftfahrt-Bundesamt (KBA), Verflechtung VE 7 time series
+https://www.kba.de/DE/Statistik/Forschungsdatenzentrum/Datenangebot/Verkehr_europaeischer_Lastkraftfahrzeuge/Verflechtung_VE7_Zeitreihe/Verflechtung_VE7_Zeitreihe_node.html
+
+The KBA page did not open during verification. The local release is ve7_2010_2024.csv. See referenzhandbuch_VE7.pdf for the dataset documentation.

@@ -1,0 +1,4 @@
+Kraftfahrt-Bundesamt (KBA), VD 1a loaded journeys
+https://www.govdata.de/suche/daten/vd-1a-2023-verkehr-deutscher-lastkraftfahrzeuge-lastfahrten-fahrzeugbezogen84ce2?ids=1e465b3b-75e4-4371-9ade-e722178f0cea
+
+The GovData record is titled VD 1a - 2024. The local files are grouped by year.

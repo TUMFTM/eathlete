@@ -1,0 +1,4 @@
+Static ITP truck parking data, with an overview and sample files from Toll Collect
+https://company.toll-collect.de/de/produkte-loesungen/daten-geoinformationssysteme/lkw-stellplatzinformationsdienst/datenangebot/
+
+The parser uses ITP_StatischeDaten_bundesweit_20220513_1357.xml. See Hinweise_zu_den_statischen_ITP_Daten.pdf for the local snapshot documentation.

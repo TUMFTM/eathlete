@@ -1,0 +1,8 @@
+Eurostat GISCO NUTS boundaries
+https://ec.europa.eu/eurostat/de/web/gisco/geodata/statistical-units/territorial-units-statistics
+
+2021 GeoJSON release
+https://gisco-services.ec.europa.eu/distribution/v2/nuts/nuts-2021-files.html
+
+2024 GeoJSON release
+https://gisco-services.ec.europa.eu/distribution/v2/nuts/nuts-2024-files.html

@@ -1,0 +1,10 @@
+TUM FTM DT-CARGO source dataset and documentation
+https://github.com/TUMFTM/dt-cargo
+
+Dataset archive
+https://doi.org/10.5281/zenodo.7599687
+
+Dataset paper
+https://doi.org/10.1016/j.dib.2023.109246
+
+utilization_week.csv is the local hourly profile used by the parser.

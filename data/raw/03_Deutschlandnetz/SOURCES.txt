@@ -1,0 +1,7 @@
+Autobahn GmbH truck fast-charging site list, dated 10 July 2024
+https://www.autobahn.de/storage/user_upload/qbank/Standortliste_Lkw-Ladenetz.pdf
+
+Nationale Leitstelle Ladeinfrastruktur project page
+https://nationale-leitstelle.de/bestand-ausbau/lkw-schnellladenetz/
+
+The first link is the published site-list PDF. The parser reads the local Excel workbook.

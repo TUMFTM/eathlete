@@ -1,0 +1,4 @@
+Kraftfahrt-Bundesamt (KBA), VD 1b unloaded journeys
+https://www.govdata.de/suche/daten/vd-1b-2024-verkehr-deutscher-lastkraftfahrzeuge-leerfahrten-fahrzeugbezogen?ids=5d772c21-bdb0-4de1-9a83-1974973355e6
+
+The GovData record links to the KBA documentation and CSV for 2024. The local files are grouped by year.

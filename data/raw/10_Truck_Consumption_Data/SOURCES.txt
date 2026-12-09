@@ -1,0 +1,3 @@
+Project truck energy-consumption arrays. Repository history identifies these as the Schneider vehicle data.
+
+No public source URL was found for gvw.npy, energy_gvw.npy, or v_gvw.npy. The arrays are stored in the repository.

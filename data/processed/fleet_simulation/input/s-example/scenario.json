@@ -1,0 +1,21 @@
+{
+  "network_id": "n-t01",
+  "reference_year": 2023,
+  "start_date": "2023-01-01T00:00:00",
+  "end_date": "2023-01-04T00:00:00",
+  "timestep_size": 60,
+  "share_hub_based": 0.4,
+  "truck_battery_capacity": 400,
+  "charging_power_kw": 400,
+  "min_soc": 0.5,
+  "baseline_fleet_size": 25,
+  "opt_chargers_factor": 1.0,
+  "opt_vehicles_factor": 1.0,
+  "initial_hub_weights": {
+    "DE-BB-365202": 1,
+    "DE-NW-000037": 1,
+    "DE-NW-000003": 1,
+    "DE-ST-002031": 1,
+    "DE-ST-038011": 1
+  }
+}

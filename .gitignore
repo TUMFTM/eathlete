@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+data/processed/hub_location/output/*
+/data/processed/fleet_simulation/output/*
+.vscode/
+.idea/

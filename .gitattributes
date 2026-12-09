@@ -1,0 +1,4 @@
+* !text !filter !merge !diff
+
+*.pkl filter=lfs diff=lfs merge=lfs -text
+eathlete/fleet_simulation/eathlete-matsim.jar filter=lfs diff=lfs merge=lfs -text

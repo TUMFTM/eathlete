@@ -1,0 +1,49 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - when: never
+
+stages:
+  - prepare
+  - execute
+
+variables:
+  # PARAM MODIFICATION HERE
+  SCENARIO_SELECTION: "calibration"  # testing, calibration, evaluation, or one scenario id
+  # RERUN selects the starting point of the pipeline (see eathlete/fleet_simulation/rerun.py).
+  # Shared graph, truncation, and order processing run in separate serial stages; scenario-specific DB data and input files
+  # are generated later inside the parallel optimize jobs:
+  #   all          - regenerate graphs, truncation routes, shared traffic-flow/order data, and scenario data
+  #   orders       - reuse graphs; refresh truncation routes, shared traffic-flow/order data, and scenario data
+  #   traffic_flow - reuse graphs and truncation routes; refresh shared traffic-flow/order data and scenario data
+  #   scenarios    - reuse graph/shared data; regenerate scenario DB data and input files
+  #   evaluation   - skip preprocessing/optimize; only rerun evaluate + plot
+  #   plotting     - skip preprocessing/optimize/evaluate; only rerun plot
+  RERUN: "scenarios"
+  PLOT_EXPORT_FORMAT: "both"  # png, pdf, or both
+  RESOURCE_TRACKING: "false"  # collect CPU/RAM and SMB/DB traffic/timing reports as job artifacts
+  RESOURCE_SAMPLE_INTERVAL_SECONDS: "5"
+  SMB_RESULTS_SUBDIR: "ftm/projekt_2/EV_Simulation/eATHLETE"  # path prefix on the SMB share
+
+generate_child_pipeline:
+  stage: prepare
+  image: python:3.12
+  script:
+    - pip install --no-cache-dir joblib pandas psycopg2-binary python-dotenv shapely sqlalchemy
+    - python -m scripts.fleet_simulation.ci_main generate-child-pipeline --output child-pipeline.yml
+  artifacts:
+    when: always
+    expire_in: 1 hour
+    paths:
+      - child-pipeline.yml
+
+run_child_pipeline:
+  stage: execute
+  needs:
+    - job: generate_child_pipeline
+      artifacts: true
+  trigger:
+    include:
+      - artifact: child-pipeline.yml
+        job: generate_child_pipeline
+    strategy: depend
