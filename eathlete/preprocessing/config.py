@@ -29,11 +29,11 @@ HIGHWAY_TYPES = (
 )
 
 # conventional route preprocessing
-DOD_OFF_HIGHWAY = 0.2  # before entering the highway, trucks always charge at x% up to 100% SoC
+SOC_BUFFER = 0.2  # L0/L5 arrival reserve and off-highway recharge threshold
 LEN_DRIVING_STINT = 4.5 * 3600  # [s]
 
-# swap hub calculation
-SOC_BUFFER = 0.01
+# hub network and swap hub calculation
+HUB_SOC_BUFFER = 0.01
 
 # comparison: charging network for conventional truck operation
 # planned German fast charging network, 400 kW power per charging point --> network_id = 148

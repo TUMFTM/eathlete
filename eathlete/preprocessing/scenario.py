@@ -329,7 +329,7 @@ def prepare_matsim_input(scenario_data: ScenarioData):
     generate_network_xml(scenario_data)
     generate_charger_xml(scenario_data)
     generate_matsim_config_file(scenario_data)
-    generate_evehicles_xml(scenario_data)
+    generate_evehicles_xml(scenario_data, include_completion_energy=True)
     generate_dvrp_vehicles_xml(scenario_data)
     generate_travel_times_csv(scenario_data)
     generate_input_plan_xml(scenario_data)

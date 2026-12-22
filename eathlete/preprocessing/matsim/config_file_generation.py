@@ -1,4 +1,4 @@
-from eathlete.preprocessing.config import FACTOR_NETWORK_DISTANCE
+from eathlete.preprocessing.config import FACTOR_NETWORK_DISTANCE, SOC_BUFFER
 from eathlete.utils.parameterization import get_truck_speed
 from eathlete.fleet_simulation.params import PICKUP_DROPOFF_DURATION, MATSIM_CRS
 import xml.etree.ElementTree as ET
@@ -213,6 +213,7 @@ def generate_matsim_config_file(scenario_data):
     # EV contrib
     add_module(name="ev", root=root, params={
         "chargersFile": f"{scenario_dir}/charger_network.xml",
+        "minArivalSoc": str(SOC_BUFFER),
         #  "chargeTimeStep": str(scenario_data.fleet_simulation_params["timestep_size"]), bound to qsim timestep size
         # DO NOT CHANGE this parameter: charging process won't be started
         # @ Comment("charging will be simulated every 'chargeTimeStep'-th time step")

@@ -12,9 +12,9 @@ def round_dynamically(val):
     For example, 123.456 becomes 123.46 and 0.001234 becomes 0.00123.
 
     :param val: Value to round.
-    :return: Value rounded to two decimal places at magnitudes of at least one, or three significant digits for smaller values. Zero and non-floats are returned as supplied.
+    :return: Value rounded to two decimal places at magnitudes of at least one, or three significant digits for smaller values. Zero, non-finite floats, and non-floats are returned as supplied.
     """
-    if not isinstance(val, float) or val == 0:
+    if not isinstance(val, float) or val == 0 or not math.isfinite(val):
         return val
 
     if abs(val) >= 1:

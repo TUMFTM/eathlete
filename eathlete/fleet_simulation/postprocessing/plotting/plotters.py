@@ -3,14 +3,14 @@
 from pathlib import Path
 from types import SimpleNamespace
 import math
-import warnings
 
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib import cbook
 from matplotlib.transforms import Bbox as matplotlib_bbox
+from matplotlib.transforms import offset_copy
 from matplotlib.lines import Line2D
-from matplotlib.legend_handler import HandlerPatch
+from matplotlib.legend_handler import HandlerBase, HandlerPatch
 from matplotlib.offsetbox import AnchoredOffsetbox, DrawingArea
 from matplotlib.text import Text
 from matplotlib.ticker import FuncFormatter
@@ -32,11 +32,11 @@ from eathlete.filepaths_config import (
     HUB_NETWORK_DIR,
 )
 from eathlete.fleet_simulation.params import (
-    CALIBRATION_MODE, DEFAULT_SCENARIO_SETTINGS, DEFAULT_CHARGER_REDUCTION_FACTORS,
+    AVERAGE_MILEAGE, CALIBRATION_MODE, DEFAULT_SCENARIO_SETTINGS, DEFAULT_CHARGER_REDUCTION_FACTORS,
+    NUM_MANUAL_TRUCKS, REGIONAL_MILEAGE, TRANSITION_SETTINGS,
 )
 from eathlete.fleet_simulation.postprocessing.plotting.config import (
     ADDITIONAL_SYSTEM_ANALYSIS_PLOTS, PLOT_FONT_FAMILY, PUBLICATION_DPI,
-    GRID_UTILIZATION_LABEL_POSITIONS,
     AXIS_LABEL_FONT_SIZE, COLORS, LEGEND_FONT_SIZE, TICK_LABEL_FONT_SIZE,
     SINGLE_COLUMN_FIGURE_SIZE,
     DOUBLE_COLUMN_WIDTH_IN, DOUBLE_COLUMN_FIGURE_SIZE, DOUBLE_COLUMN_TALL_FIGURE_SIZE,
@@ -50,6 +50,7 @@ from eathlete.fleet_simulation.postprocessing.processing.evaluation_processing i
     _resample_events_to_minutes, _weighted_kde_values, _relocation_arrival_mask,
     _count_hub_arrivals, _regional_order_flow_counts, _regional_pickup_matching, _empty_h2h_edge_flows,
     read_network_comparison_results, read_plot_summaries, peak_load_scenario_pairs, constant_network_load_mw,
+    grid_connection_ids,
 )
 from eathlete.utils.parameterization import get_cost_params
 
@@ -88,24 +89,18 @@ def zero_inclusive_mean(summaries, valid_ids):
 
 def _pool_related_grid_capacities(hubs, summaries):
     """Pool related facilities before calculating connection shortfalls."""
-    links = nx.Graph()
-    links.add_nodes_from(hubs.hub_id)
-    if "related_hub" in hubs:
-        valid_ids = set(hubs.hub_id)
-        for hub_id, related in zip(hubs.hub_id, hubs.related_hub):
-            if pd.notna(related) and str(related) in valid_ids:
-                links.add_edge(hub_id, str(related))
-    groups = sorted((sorted(group) for group in nx.connected_components(links)), key=lambda group: group[0])
+    related = hubs.set_index("hub_id").get("related_hub", pd.Series(index=hubs.hub_id, dtype=object))
+    connections = grid_connection_ids(related.to_dict())
     indexed = hubs.set_index("hub_id")
     records, pooled_values = [], {mode: [] for mode in summaries}
-    for members in groups:
-        group = indexed.loc[members]
-        records.append({"hub_id": members[0],
+    for connection_id, group in indexed.groupby(connections):
+        records.append({"hub_id": connection_id,
                         "planned_capacity_mw": group.planned_capacity_mw.sum(),
                         "geometry": gpd.points_from_xy([group.geometry.x.mean()],
                                                        [group.geometry.y.mean()])[0]})
         for mode, (_, required, _) in summaries.items():
-            pooled_values[mode].append(required.reindex(members).sum())
+            # Evaluation stores the coincident peak on the representative hub only.
+            pooled_values[mode].append(required.reindex(group.index).sum())
     pooled_hubs = gpd.GeoDataFrame(records, geometry="geometry", crs=hubs.crs)
     pooled_summaries = {
         mode: (regional, pd.Series(pooled_values[mode], index=pooled_hubs.hub_id), traffic)
@@ -160,20 +155,44 @@ def _bar_segment_label_fits(segment_height: float, axis_height: float, min_axis_
     return axis_height != 0 and abs(segment_height) / abs(axis_height) >= min_axis_fraction
 
 
-def _bar_and_line_legend_box(bar_heading, bars, line_heading, lines):
+class _StackedLineLegendHandler(HandlerBase):
+    def create_artists(self, legend, lines, xdescent, ydescent, width, height, fontsize, trans):
+        centers = height * (0.5 + 0.32 * ((len(lines) - 1) / 2 - np.arange(len(lines)))) - ydescent
+        return [
+            Line2D([-xdescent, width - xdescent], [y, y], transform=trans,
+                   color=line.get_color(), linestyle=line.get_linestyle(), linewidth=line.get_linewidth())
+            for line, y in zip(lines, centers)
+        ]
+
+
+def _bar_and_line_legend_box(bar_heading, bars, line_heading, lines, *, line_spacing=None, heading_renderer=None):
     """Draw two headings above aligned swatch and line entries."""
-    box = DrawingArea(338, 31)
-    for x, heading in ((79, bar_heading), (259, line_heading)):
-        box.add_artist(Text(x, 24, heading, ha="center", va="center", fontsize=LEGEND_FONT_SIZE))
+    default_spacing = 65 if len(lines) == 2 else 53
+    line_spacing = default_spacing if line_spacing is None else line_spacing
+    extra_width = len(lines) * (line_spacing - default_spacing)
+    box = DrawingArea(338 + extra_width, 31)
+    line_start = 238 - default_spacing * (len(lines) - 1) / 2
+    heading_groups = (
+        (bar_heading, 79, 5, 53, bars),
+        (line_heading, 259 + extra_width / 2, line_start, line_spacing, lines),
+    )
+    for heading, center, start, spacing, entries in heading_groups:
+        title = Text(center, 24, heading, ha="center", va="center", fontsize=LEGEND_FONT_SIZE)
+        if heading_renderer is not None:
+            label_width, _, _ = heading_renderer.get_text_width_height_descent(
+                entries[-1][0], title.get_fontproperties(), ismath=False,
+            )
+            group_width = (len(entries) - 1) * spacing + 30 + label_width / heading_renderer.points_to_pixels(1)
+            title.set_x(start + group_width / 2)
+        box.add_artist(title)
     for index, (label, fills) in enumerate(bars):
         x = 5 + 53 * index
         box.add_artist(Text(x + 30, 8, label, va="center", fontsize=LEGEND_FONT_SIZE))
         height = 8 / len(fills)
         for layer, fill in enumerate(fills):
             box.add_artist(Rectangle((x, 4 + layer * height), 25, height, facecolor=fill, edgecolor="none"))
-    line_spacing = 65 if len(lines) == 2 else 53
     for index, (label, color, linestyle, marker) in enumerate(lines):
-        x = 238 + line_spacing * (index - (len(lines) - 1) / 2)
+        x = line_start + index * line_spacing
         box.add_artist(Text(x + 30, 8, label, va="center", fontsize=LEGEND_FONT_SIZE))
         box.add_artist(Line2D([x, x + 12.5, x + 25], [8, 8, 8], color=color, linestyle=linestyle,
                               linewidth=1.4, marker=marker, markersize=4, markevery=[1]))
@@ -250,6 +269,24 @@ def _align_secondary_yaxis_ticks(primary_ax: plt.Axes, secondary_ax: plt.Axes) -
     secondary_ax.set_ylim(bottom=0, top=aligned_secondary_top)
     secondary_ax.set_yticks(secondary_ticks)
     secondary_ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
+
+
+def _axis_multiplier(exponent, format_tick=lambda value, _: FuncFormatter.fix_minus(f"{value:g}")):
+    """Display the power of ten for ticks already expressed in scaled units."""
+    formatter = FuncFormatter(format_tick)
+    formatter.set_offset_string(rf"$\times 10^{{{exponent}}}$")
+    return formatter
+
+
+def _format_axis_thousands(axis, *, absolute=False):
+    """Display continuous ticks of at least one thousand with a shared multiplier."""
+    magnitude = max(abs(value) for value in axis.get_view_interval())
+    if magnitude >= 1000:
+        axis.set_major_formatter(_axis_multiplier(
+            3, lambda value, _: FuncFormatter.fix_minus(f"{(abs(value) if absolute else value) / 1000:g}"),
+        ))
+    elif absolute:
+        axis.set_major_formatter(FuncFormatter(lambda value, _: f"{abs(value):g}"))
 
 
 def _format_thousands(value: float, decimals: int = 0) -> str:
@@ -618,19 +655,19 @@ class ResultsPlotter:
         ax.axhline(0, color=self.color_scheme["black"], linewidth=0.7)
         ax.set_xlim(-0.5, len(counts) - 0.5)
         ax.set_xticks([])
-        ax.set_ylabel("Arrivals during simulation [arrivals]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Arrivals during simulation in arrivals", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: _format_thousands(abs(value))))
+        _format_axis_thousands(ax.yaxis, absolute=True)
         ax.set_axisbelow(True)
         ax.grid(axis="y", color="#D9D9D9", linewidth=0.6)
         ax.spines[["top", "right"]].set_visible(False)
         transfer_ax.bar(positions, counts["cross_side_transfers"], width=0.9, linewidth=0,
                         color=self.color_scheme["green"], label="Regional transfers to related facility")
-        transfer_ax.set_ylabel("Regional transfers\n[transfers]", fontsize=AXIS_LABEL_FONT_SIZE)
+        transfer_ax.set_ylabel("Regional transfers\nin transfers", fontsize=AXIS_LABEL_FONT_SIZE)
         transfer_ax.set_xlabel("Hubs, ordered by total arrivals", fontsize=AXIS_LABEL_FONT_SIZE)
         transfer_ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
-        transfer_ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: _format_thousands(value)))
         transfer_ax.set_ylim(bottom=0)
+        _format_axis_thousands(transfer_ax.yaxis)
         transfer_ax.set_axisbelow(True)
         transfer_ax.grid(axis="y", color="#D9D9D9", linewidth=0.6)
         transfer_ax.spines[["top", "right"]].set_visible(False)
@@ -692,13 +729,17 @@ class ResultsPlotter:
             label="Summed distance",
         )
 
-        ax_orders.set_xlabel("Shortest route length [km]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax_orders.set_ylabel("Orders [million orders/a]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax_distance.set_ylabel("Summed distance [billion km/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_orders.set_xlabel("Shortest route length in km", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        ax_orders.set_ylabel("Orders in orders/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_orders.yaxis.set_major_formatter(_axis_multiplier(6))
+        ax_distance.set_ylabel("Summed distance in km/a", fontsize=AXIS_LABEL_FONT_SIZE)
         ax_orders.set_xlim(left=0, right=bin_edges[-1])
+        _format_axis_thousands(ax_orders.xaxis)
         ax_orders.set_ylim(bottom=0)
         ax_distance.set_ylim(bottom=0)
         _align_secondary_yaxis_ticks(ax_orders, ax_distance)
+        ax_distance.yaxis.set_major_formatter(_axis_multiplier(9))
+        ax_distance.yaxis.set_offset_position("right")
         ax_orders.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax_distance.tick_params(axis="y", labelsize=TICK_LABEL_FONT_SIZE)
         ax_orders.grid(True, axis="y", color="#D9D9D9", linewidth=0.8)
@@ -768,8 +809,10 @@ class ResultsPlotter:
                 label=label,
             )
 
-        ax.set_xlabel("Route length [km]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Distance [billion km/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Route length in km", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        _format_axis_thousands(ax.xaxis)
+        ax.set_ylabel("Distance in km/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.set_ylim(bottom=0)
         ax.grid(True, color="#D9D9D9", linewidth=0.8)
@@ -846,11 +889,12 @@ class ResultsPlotter:
         max_bubble_area = 110.
         bounds = outline.total_bounds
         width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
-        figure_height_mm = 151
+        key_padding_mm = 4
+        figure_height_mm = 151 + key_padding_mm
         figure_size = (DOUBLE_COLUMN_WIDTH_IN, figure_height_mm / MM_PER_INCH)
         fig, axes = plt.subplots(1, 2, figsize=figure_size)
         fig.subplots_adjust(left=.025, right=.975, top=1 - 4.4 / figure_height_mm,
-                            bottom=16.9 / figure_height_mm, wspace=.025)
+                            bottom=(16.9 + key_padding_mm) / figure_height_mm, wspace=.025)
         for ax, (direction, title) in zip(axes, [
             ("outgoing", "First mile legs"),
             ("arriving", "Last mile legs"),
@@ -875,12 +919,12 @@ class ResultsPlotter:
             ax.set_aspect("equal")
             ax.set_axis_off()
             ax.set_title(title, fontsize=AXIS_LABEL_FONT_SIZE, fontweight="normal", pad=8)
-        key_y = 11.64 / figure_height_mm
-        caption_y = 19.7 / figure_height_mm
+        key_y = (11.64 + key_padding_mm) / figure_height_mm
+        caption_y = (19.7 + key_padding_mm) / figure_height_mm
         circle_x = .81
         for center_x, norm, cmap, label, formatter in [
-            (.17, region_norm, "Blues", "Orders [million orders/a]", FuncFormatter(lambda value, _: f"{value / 1e6:g}")),
-            (.485, leg_norm, "Oranges", "Average regional leg distance [km]", None),
+            (.17, region_norm, "Blues", "Orders in orders/a", _axis_multiplier(6, lambda value, _: f"{value / 1e6:g}")),
+            (.485, leg_norm, "Oranges", "Average regional leg distance in km", None),
         ]:
             bar = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap),
                                cax=fig.add_axes([center_x - .125, key_y - 1.42 / figure_height_mm,
@@ -889,7 +933,7 @@ class ResultsPlotter:
             fig.text(center_x, caption_y, label, ha="center", va="top", fontsize=LEGEND_FONT_SIZE)
             bar.ax.tick_params(labelsize=TICK_LABEL_FONT_SIZE)
         reference = _round_up_axis_step(max_legs)
-        fig.text(circle_x, caption_y, "Regional legs [million legs/a]",
+        fig.text(circle_x, caption_y, "Regional legs in million legs/a",
                  ha="center", va="top", fontsize=LEGEND_FONT_SIZE)
         fig.legend(handles=[Line2D([], [], linestyle="none", marker="o", markerfacecolor="#FDD0A2",
                                   markeredgecolor="#4D4D4D",
@@ -975,7 +1019,7 @@ class ResultsPlotter:
                                   linewidth=4 * value / max_flow, label=_format_thousands(value))
                             for value in flow_reference * np.array([.25, .5, 1.])],
                    loc="lower left", bbox_to_anchor=(.62, .10), frameon=False,
-                   title="Empty H2H trips [trips/a]", fontsize=LEGEND_FONT_SIZE,
+                   title="Empty H2H trips in trips/a", fontsize=LEGEND_FONT_SIZE,
                    title_fontsize=LEGEND_FONT_SIZE)
         fig.canvas.draw()
         pixels_per_unit = ax.transData.transform((1, 0))[0] - ax.transData.transform((0, 0))[0]
@@ -987,7 +1031,7 @@ class ResultsPlotter:
                                   label=_format_thousands(value))
                             for value in order_reference * np.array([.25, .5, 1.])],
                    loc="lower left", bbox_to_anchor=(.035, .015), ncol=3, frameon=False,
-                   title="Circle area: destination orders [orders/a]", fontsize=LEGEND_FONT_SIZE,
+                   title="Circle area: destination orders in orders/a", fontsize=LEGEND_FONT_SIZE,
                    title_fontsize=LEGEND_FONT_SIZE)
         self._save_publication_figure(fig, self.operational_plots_dir / "relocation_matching_map")
         plt.close(fig)
@@ -1143,8 +1187,9 @@ class ResultsPlotter:
                 linewidth=1.4, label=f"{automation_mode} unloaded OpEx share",
             )
 
-        ax.set_xlabel("Battery capacity [kWh]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax.set_ylabel("Distance [billion km/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Battery capacity in kWh", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Distance in km/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.set_xlim(left=-0.55, right=len(capacities) - 0.45)
         ax.set_xticks(group_positions)
@@ -1153,7 +1198,7 @@ class ResultsPlotter:
         ax.grid(True, axis="y", color="#D9D9D9", linewidth=0.8)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        cost_ax.set_ylabel("Unloaded cost share [% of total OpEx]", fontsize=AXIS_LABEL_FONT_SIZE)
+        cost_ax.set_ylabel("Unloaded cost share in % of total OpEx", fontsize=AXIS_LABEL_FONT_SIZE)
         cost_ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         cost_ax.tick_params(axis="y", which="both", length=0)
         max_cost = plot_df["unloaded_opex_percent"].max()
@@ -1271,8 +1316,9 @@ class ResultsPlotter:
                     fontsize=8,
                 )
 
-        ax.set_xlabel("Battery capacity [kWh]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax.set_ylabel("Hours [billion h/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Battery capacity in kWh", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Hours in h/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.set_xticks(group_positions)
         ax.set_xticklabels([f"{capacity:g}" for capacity in capacities], fontsize=TICK_LABEL_FONT_SIZE)
@@ -1313,11 +1359,12 @@ class ResultsPlotter:
         fig, ax = plt.subplots(figsize=self.operational_figure_size_tall)
         image = ax.imshow(heatmap_df.to_numpy(), cmap="Blues", aspect="auto", origin="lower")
         colorbar = fig.colorbar(image, ax=ax)
-        colorbar.set_label("Average H2H mileage per vehicle [km/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        colorbar.set_label("Average H2H mileage per vehicle in km/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        _format_axis_thousands(colorbar.ax.yaxis)
         colorbar.ax.tick_params(labelsize=TICK_LABEL_FONT_SIZE)
 
-        ax.set_xlabel("Battery capacity [kWh]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax.set_ylabel("Charging power [kW]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Battery capacity in kWh", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Charging power in kW", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.set_xticks(np.arange(len(heatmap_df.columns)))
         ax.set_xticklabels([f"{capacity:g}" for capacity in heatmap_df.columns], fontsize=TICK_LABEL_FONT_SIZE)
@@ -1367,7 +1414,7 @@ class ResultsPlotter:
             usage_config,
             usage_cols,
             x_col="truck_battery_capacity_kwh",
-            x_label="Battery capacity [kWh]",
+            x_label="Battery capacity in kWh",
             output_stem="h2h_usage_time_by_battery_capacity",
         )
 
@@ -1390,7 +1437,7 @@ class ResultsPlotter:
             usage_config,
             usage_cols,
             x_col="charging_power",
-            x_label="Charging power [kW]",
+            x_label="Charging power in kW",
             output_stem="h2h_usage_time_by_charging_power",
         )
 
@@ -1507,7 +1554,8 @@ class ResultsPlotter:
                 )
 
         ax.set_xlabel(x_label, fontsize=AXIS_LABEL_FONT_SIZE)
-        ax.set_ylabel("Usage time [billion h/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Usage time in h/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.grid(True, axis="y", color="#D9D9D9", linewidth=0.8)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
@@ -1581,7 +1629,7 @@ class ResultsPlotter:
             ax.set_ylim(0, y_ticks[-1])
             ax.set_yticks(y_ticks)
             ax.set_xlabel("Automation level", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-            ax.set_ylabel("Average time [h]", fontsize=AXIS_LABEL_FONT_SIZE)
+            ax.set_ylabel("Average time in h", fontsize=AXIS_LABEL_FONT_SIZE)
             ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
             ax.tick_params(axis="x", length=0, pad=9)  # keep labels clear of near-zero delay markers
             ax.set_axisbelow(True)
@@ -1593,7 +1641,7 @@ class ResultsPlotter:
                 for _, label, marker, area_factor in measures
             ]
             self._add_automation_battery_size_legends(
-                fig, scenario_df, automation_config, "charging_power", "Charging power [kW]", marker_area_scale,
+                fig, scenario_df, automation_config, "charging_power", "Charging power in kW", marker_area_scale,
                 extra_groups=[("Time", measure_handles, 1.0)],
                 show_automation=False, legend_borderpad=0.1,
             )
@@ -1619,7 +1667,6 @@ class ResultsPlotter:
         ]
         for plot_fn in plot_calls:
             plot_fn(self.evaluation_df, None)
-        self.plot_automation_grid_voltage_requirement_map()
         return
 
 
@@ -1635,8 +1682,11 @@ class ResultsPlotter:
         network_capacities = self._network_grid_connection_capacities(selected_ids)
         planned_connection_mw = next(iter(network_capacities.values())) * 1000
         rows = results_df.drop_duplicates("scenario_id").set_index("scenario_id")
-        constant_loads = {high_id: constant_network_load_mw(high)
-                          for mode, (_, high_id, _, high) in pairs.items() if mode in ("L4", "L5")}
+        connection_mw = self.plot_summaries["grid_utilization"].set_index("scenario_id").total_connection_gw * 1000
+        high_connections = {mode: connection_mw.loc[high_id] for mode, (_, high_id, _, _) in pairs.items()
+                            if high_id in connection_mw.index}
+        constant_loads = {mode: constant_network_load_mw(high)
+                          for mode, (_, _, _, high) in pairs.items() if mode in ("L4", "L5")}
 
         def curve_legend_label(which, title):
             configurations = [(mode, float(rows.loc[pair[which], "truck_battery_capacity_kwh"]),
@@ -1650,7 +1700,8 @@ class ResultsPlotter:
 
         low_label = curve_legend_label(0, "Low-peak scenario")
         high_label = curve_legend_label(1, "High-peak scenario")
-        extra_legend_lines = max(low_label.count("\n"), high_label.count("\n"))
+        has_references = bool(high_connections or constant_loads)
+        extra_legend_lines = max(low_label.count("\n"), high_label.count("\n"), int(has_references))
         fig, axes = plt.subplots(3, 1, figsize=(DOUBLE_COLUMN_WIDTH_IN, 190 / MM_PER_INCH),
                                  sharex=True, sharey=True)
         mode_colors = {"L0": self.color_scheme["blue_primary"],
@@ -1661,11 +1712,13 @@ class ResultsPlotter:
         day_ticks = [day + (min(day + pd.Timedelta(days=1), first.index[-1]) - day) / 2
                      for day in day_starts]
         day_labels = [day.strftime("%a") for day in day_starts]
-        maximum = max(planned_connection_mw, max(float(high.max()) for _, _, _, high in pairs.values()))
+        maximum = max(planned_connection_mw, *high_connections.values(),
+                      *(float(high.max()) for _, _, _, high in pairs.values()))
         for ax, mode in zip(axes, ("L0", "L4", "L5")):
             color = mode_colors[mode]
             ax.text(.02, .96, mode, transform=ax.transAxes,
-                    ha="left", va="top", fontsize=12, zorder=6)
+                    ha="left", va="top", fontsize=12, zorder=6,
+                    bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
             ax.axhspan(0, planned_connection_mw, color="gray", alpha=.10, zorder=-1)
             if mode in pairs:
                 low_id, high_id, low, high = pairs[mode]
@@ -1673,39 +1726,39 @@ class ResultsPlotter:
                                 step="post", color=color, alpha=.15, linewidth=0, zorder=1)
                 ax.step(low.index, low, where="post", color=color, linestyle="--", linewidth=1.1, zorder=3)
                 ax.step(high.index, high, where="post", color=color, linestyle="-", linewidth=1.1, zorder=3)
+                grid_connection = high_connections.get(mode)
+                if grid_connection is not None:
+                    ax.axhline(grid_connection, color=color, linestyle=":", linewidth=1.1, zorder=2)
                 if mode in ("L4", "L5"):
-                    constant_load = constant_loads[high_id]
-                    ax.axhline(constant_load, color=reference_color, linestyle="-", linewidth=.6, zorder=2)
-                    peak = float(high.max())
+                    constant_load = constant_loads[mode]
+                    ax.axhline(constant_load, color=reference_color, linestyle="-", linewidth=.6, zorder=4)
                     dimensions = []
-                    if not np.isclose(peak, constant_load):
+                    transform = ax.get_yaxis_transform()
+                    if grid_connection is not None and not np.isclose(grid_connection, constant_load):
                         dimensions.append((1.065, constant_load))
-                    if peak > planned_connection_mw and not np.isclose(peak, planned_connection_mw):
+                    if grid_connection is not None and not np.isclose(grid_connection, planned_connection_mw):
                         dimensions.append((1.025, planned_connection_mw))
                     if dimensions:
-                        # Horizontal positions use axes coordinates to reserve the right-hand margin.
-                        transform = ax.get_yaxis_transform()
-                        peak_fraction = (high.idxmax() - high.index[0]) / (high.index[-1] - high.index[0])
-                        ax.plot([peak_fraction, max(x for x, _ in dimensions) + .015], [peak, peak],
+                        end_x = max(x for x, _ in dimensions) + .015
+                        ax.plot([1., end_x], [grid_connection, grid_connection], transform=transform,
+                                color=color, linestyle=":", linewidth=1.1, clip_on=False, zorder=4)
+                    for dimension_x, target_load in dimensions:
+                        ax.plot([1., dimension_x + .015], [target_load, target_load],
                                 transform=transform, color=reference_color, linewidth=.6,
                                 clip_on=False, zorder=4)
-                        for dimension_x, target_load in dimensions:
-                            ax.plot([1., dimension_x + .015], [target_load, target_load],
-                                    transform=transform, color=reference_color, linewidth=.6,
-                                    clip_on=False, zorder=4)
-                            ax.annotate("", xy=(dimension_x, target_load), xytext=(dimension_x, peak),
-                                        xycoords=transform, textcoords=transform, annotation_clip=False, zorder=4,
-                                        arrowprops={"arrowstyle": "-|>", "color": reference_color,
-                                                    "linewidth": .7, "mutation_scale": 6,
-                                                    "shrinkA": 0, "shrinkB": 0})
-                            reduction_pct = 100 * (peak - target_load) / peak
-                            short_dimension = (peak - target_load) / maximum < .14
-                            ax.text(dimension_x - .018 if short_dimension else dimension_x,
-                                    (peak + target_load) / 2, f"-{reduction_pct:.1f}%", transform=transform,
-                                    rotation=0 if short_dimension else 90,
-                                    ha="right" if short_dimension else "center", va="center", fontsize=9,
-                                    color=reference_color, clip_on=False, zorder=5,
-                                    bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
+                        ax.annotate("", xy=(dimension_x, target_load), xytext=(dimension_x, grid_connection),
+                                    xycoords=transform, textcoords=transform, annotation_clip=False, zorder=4,
+                                    arrowprops={"arrowstyle": "-|>", "color": reference_color,
+                                                "linewidth": .7, "mutation_scale": 6,
+                                                "shrinkA": 0, "shrinkB": 0})
+                        reduction_pct = 100 * (grid_connection - target_load) / grid_connection
+                        short_dimension = (grid_connection - target_load) / maximum < .2
+                        ax.text(dimension_x - .018 if short_dimension else dimension_x,
+                                (grid_connection + target_load) / 2, f"-{reduction_pct:.1f}%", transform=transform,
+                                rotation=0 if short_dimension else 90,
+                                ha="right" if short_dimension else "center", va="center", fontsize=9,
+                                color=reference_color, clip_on=False, zorder=5,
+                                bbox={"facecolor": "white", "edgecolor": "none", "pad": 1})
                     print(f"{mode} constant load: high-peak {constant_load:.2f} MW")
                 print(f"{mode} network load: lowest peak {low_id} ({low.max():.2f} MW); "
                       f"highest peak {high_id} ({high.max():.2f} MW)")
@@ -1713,22 +1766,36 @@ class ResultsPlotter:
                 ax.text(.5, .5, "No scenarios", transform=ax.transAxes,
                         ha="center", va="center", fontsize=TICK_LABEL_FONT_SIZE)
             ax.annotate("Planned grid connection", xy=(.98, planned_connection_mw),
-                        xycoords=("axes fraction", "data"), xytext=(0, -4), textcoords="offset points",
+                        xycoords=("axes fraction", "data"), xytext=(0, -3), textcoords="offset points",
                         ha="right", va="top", fontsize=TICK_LABEL_FONT_SIZE, color="#555555", zorder=5)
             ax.set_xlim(first.index[0], first.index[-1])
-            ax.set_ylim(0, max(maximum * 1.08, .1))
+            ax.set_ylim(0, max(maximum * 1.08, planned_connection_mw * 1.16, .1))
             ax.set_xticks(day_ticks, day_labels)
             ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
             ax.set_axisbelow(True)
             ax.grid(True, color="#D9D9D9", linewidth=.8)
             ax.spines[["top", "right"]].set_visible(False)
+        _format_axis_thousands(axes[0].yaxis)
         handles = [
-            Line2D([], [], color="#555555", linestyle="-", label=high_label),
-            Line2D([], [], color="#555555", linestyle="--", label=low_label),
+            tuple(Line2D([], [], color=mode_colors[mode], linestyle=style, linewidth=1.1) for mode in pairs)
+            for style in ("-", "--")
         ]
-        fig.supylabel("Total network charging load [MW]", fontsize=AXIS_LABEL_FONT_SIZE, x=.015)
-        fig.legend(handles=handles, frameon=False, fontsize=LEGEND_FONT_SIZE, ncol=2,
-                   loc="lower center", bbox_to_anchor=(.5, .015))
+        fig.supylabel("Total network charging load in MW", fontsize=AXIS_LABEL_FONT_SIZE, x=.05)
+        fig.legend(handles=handles, labels=[high_label, low_label], frameon=False, fontsize=LEGEND_FONT_SIZE, ncol=2,
+                   handler_map={tuple: _StackedLineLegendHandler()}, handleheight=1.2,
+                   loc="lower center", bbox_to_anchor=(.5, .052 if has_references else .015))
+        references = []
+        if high_connections:
+            references.append(tuple(Line2D([], [], color=mode_colors[mode], linestyle=":", linewidth=1.1)
+                                    for mode in high_connections))
+        if constant_loads:
+            references.append(Line2D([], [], color=reference_color, linewidth=.6))
+        if references:
+            reference_labels = ["High-peak grid connection"] * bool(high_connections)
+            reference_labels += ["Constant load reduction potential"] * bool(constant_loads)
+            fig.legend(handles=references, labels=reference_labels, frameon=False, fontsize=LEGEND_FONT_SIZE,
+                       ncol=len(references), handler_map={tuple: _StackedLineLegendHandler()}, handleheight=1.2,
+                       loc="lower center", bbox_to_anchor=(.5, .015))
         fig.subplots_adjust(left=.10, right=.90, top=.96, bottom=.12 + extra_legend_lines * .04, hspace=.12)
         self._save_publication_figure(fig, self.infrastructure_plots_dir / "hub_charging_power_timeseries")
         plt.close(fig)
@@ -1746,7 +1813,7 @@ class ResultsPlotter:
             results_df,
             min_soc_val,
             x_col="charging_power",
-            x_label="Charging power [kW]",
+            x_label="Charging power in kW",
             output_stem="parking_trailers_by_charging_power",
         )
 
@@ -1759,7 +1826,7 @@ class ResultsPlotter:
             results_df,
             min_soc_val,
             x_col="truck_battery_capacity_kwh",
-            x_label="Battery capacity [kWh]",
+            x_label="Battery capacity in kWh",
             output_stem="parking_trailers_by_battery_capacity",
         )
 
@@ -1794,7 +1861,7 @@ class ResultsPlotter:
         ax.set_ylim(0, y_ticks[-1])
         ax.set_yticks(y_ticks)
         ax.set_xlabel(x_label, fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Parked trailers\n[trailers/hub]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Parked trailers\nin trailers/hub", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.grid(True, axis="y", color="#D9D9D9", linewidth=0.7, zorder=0)
         ax.spines["top"].set_visible(False)
@@ -1811,153 +1878,108 @@ class ResultsPlotter:
             min_soc_val: float,
     ) -> None:
         x_col = "truck_battery_capacity_kwh"
-        opt_results_df = results_df[results_df["opt_scenario"]].copy()
-        opt_results_df["total_num_trucks_thousand"] = opt_results_df["total_num_trucks"] / 1_000
-        opt_results_df["num_h2h_trucks_thousand"] = opt_results_df["num_h2h_trucks"] / 1_000
-        opt_results_df["num_d2h_trucks_thousand"] = opt_results_df["num_d2h_trucks"] / 1_000
-        opt_results_df["num_d2d_trucks_thousand"] = opt_results_df["num_d2d_trucks"] / 1_000
-        plot_df = (
-            opt_results_df
-            .groupby([x_col, "automation_mode"], as_index=False)[
-                [
-                    "total_num_trucks_thousand",
-                    "num_h2h_trucks_thousand",
-                    "num_d2h_trucks_thousand",
-                    "num_d2d_trucks_thousand",
-                ]
-            ]
-            .mean()
-            .sort_values([x_col, "automation_mode"])
-        )
-
-        # Average the per-mode means so L0 and L5 have equal weight.
-        plot_df["automation_mode"] = plot_df["automation_mode"].replace({"L0": "L0/L5", "L5": "L0/L5"})
-        plot_df = plot_df.groupby([x_col, "automation_mode"], as_index=False).mean(numeric_only=True)
-
-        energy = (pd.to_numeric(opt_results_df["publicly_charged_energy_kwh"], errors="coerce")
-                  + pd.to_numeric(opt_results_df["privately_charged_energy_kwh"], errors="coerce"))
-        capacity = pd.to_numeric(opt_results_df[x_col], errors="coerce")
-        vehicles = pd.to_numeric(opt_results_df["total_num_trucks"], errors="coerce")
-        opt_results_df["cycles"] = (
-            energy / capacity.where(capacity > 0) / vehicles.where(vehicles > 0) / 365
-        ).replace([np.inf, -np.inf], np.nan)
-        cycle_means = opt_results_df.groupby([x_col, "automation_mode"])["cycles"].mean().unstack()
-        cycle_means["L0/L5"] = cycle_means.reindex(columns=["L0", "L5"]).mean(axis=1)
-
-        x_values = sorted(plot_df[x_col].unique())
-        group_positions = np.arange(len(x_values))
-        bar_width = 0.32
-        offsets = (-0.18, 0.18)
-        axis_font_size = 13
-        tick_font_size = 11
+        l4 = results_df.loc[results_df.opt_scenario & results_df.automation_mode.eq("L4")].copy()
+        if l4.empty:
+            return
+        l4["num_h2h_trucks_thousand"] = l4["num_h2h_trucks"] / 1_000
+        l4["num_d2h_trucks_thousand"] = np.ceil(l4["d2h_distance_km"] / REGIONAL_MILEAGE) / 1_000
+        l4["num_d2d_trucks_thousand"] = np.ceil(l4["d2d_distance_km"] / AVERAGE_MILEAGE) / 1_000
+        h2h_total_hours = l4.total_vehicle_simulation_time_h2h_h
+        l4["h2h_utilization_pct"] = 100 * (1 - l4.total_idle_time_h2h_h / h2h_total_hours.where(h2h_total_hours > 0))
+        bar_width = 0.58
         stack_config = [
             ("num_h2h_trucks_thousand", "H2H vehicles", self.color_scheme["blue_dark"]),
             ("num_d2h_trucks_thousand", "D2H vehicles", self.color_scheme["blue_mid"]),
             ("num_d2d_trucks_thousand", "D2D vehicles", self.color_scheme["blue_light"]),
         ]
+        fleet_columns = [column for column, _, _ in stack_config]
+        total_trucks = 1_000 * l4[fleet_columns].sum(axis=1)
+        annual_charged_energy = l4.publicly_charged_energy_kwh + l4.privately_charged_energy_kwh
+        l4["battery_usage_pct"] = 100 * annual_charged_energy / (365 * total_trucks * l4[x_col])
+        plot_df = l4.groupby(x_col)[fleet_columns + ["h2h_utilization_pct", "battery_usage_pct"]].mean()
+        group_positions = np.arange(len(plot_df))
+        l0_position = -1
+        l0_fleet = NUM_MANUAL_TRUCKS / 1_000
 
         fig, ax = plt.subplots(figsize=DOUBLE_COLUMN_FIGURE_SIZE)
-        ax_cycles = ax.twinx()
+        ax_utilization = ax.twinx()
+        utilization_color = self.color_scheme["orange"]
+        d2h_labels = []
         ax.set_axisbelow(True)
-        max_bar_height = plot_df["total_num_trucks_thousand"].max()
+        totals = plot_df[fleet_columns].sum(axis=1).to_numpy()
+        max_bar_height = max(l0_fleet, totals.max())
         vehicle_ticks = _round_axis_ticks(max_bar_height * 1.18, (2.5, 5, 7.5, 10, 15, 20, 25, 50))
 
-        for offset, automation_mode in zip(offsets, ("L0/L5", "L4")):
-            mode_df = (
-                plot_df[plot_df["automation_mode"] == automation_mode]
-                .set_index(x_col)
-                .reindex(x_values)
-            )
-            x_positions = group_positions + offset
-
-            if automation_mode == "L4":
-                bottom = np.zeros(len(mode_df))
-                totals = mode_df["total_num_trucks_thousand"].to_numpy()
-                for metric_col, label, color in stack_config:
-                    values = mode_df[metric_col].to_numpy()
-                    ax.bar(
-                        x_positions,
-                        values,
-                        width=bar_width,
-                        bottom=bottom,
-                        color=color,
-                        edgecolor="white",
-                        label=label,
+        ax.bar(l0_position, l0_fleet, width=bar_width, color=self.color_scheme["blue_light"], edgecolor="white")
+        bottom = np.zeros(len(plot_df))
+        for metric_col, label, color in stack_config:
+            values = plot_df[metric_col].to_numpy()
+            ax.bar(group_positions, values, width=bar_width, bottom=bottom, color=color, edgecolor="white", label=label)
+            for x_position, segment_bottom, value, total in zip(group_positions, bottom, values, totals):
+                if value > 0 and _bar_segment_label_fits(value, vehicle_ticks[-1], min_axis_fraction=.05):
+                    segment_label = ax_utilization.text(
+                        x_position,
+                        segment_bottom + value / 2,
+                        f"{value / total:.0%}",
+                        transform=ax.transData,
+                        ha="center",
+                        va="center",
+                        fontsize=TICK_LABEL_FONT_SIZE,
+                        color=_bar_label_text_color(color),
+                        bbox=dict(facecolor=color, edgecolor="none", pad=.6),
                     )
-                    for x_position, segment_bottom, value, total in zip(x_positions, bottom, values, totals):
-                        share = value / total if total > 0 else 0
-                        if value > 0 and _bar_segment_label_fits(value, vehicle_ticks[-1], min_axis_fraction=.05):
-                            ax_cycles.text(
-                                x_position,
-                                segment_bottom + value / 2,
-                                f"{share * 100:.0f}%",
-                                transform=ax.transData,
-                                ha="center",
-                                va="center",
-                                fontsize=10.5,
-                                color=_bar_label_text_color(color),
-                                bbox=dict(facecolor=color, edgecolor="none", pad=.6),
-                            )
-                    bottom += values
-                bar_tops = bottom
-            else:
-                ax.bar(
-                    x_positions,
-                    mode_df["total_num_trucks_thousand"],
-                    width=bar_width,
-                    color=self.color_scheme["blue_light"],
-                    edgecolor="white",
-                    label=None,
-                )
-                bar_tops = mode_df["total_num_trucks_thousand"].to_numpy()
+                    if metric_col == "num_d2h_trucks_thousand":
+                        d2h_labels.append((segment_label, segment_bottom, segment_bottom + value))
+            bottom += values
+        for x_position, total in zip(group_positions, totals):
+            ax.text(x_position, total + .02 * vehicle_ticks[-1], "L4", ha="center", va="bottom",
+                    fontsize=TICK_LABEL_FONT_SIZE)
 
-            for idx, x_position in enumerate(x_positions):
-                if idx >= len(bar_tops) or pd.isna(bar_tops[idx]):
-                    continue
-                ax.text(
-                    x_position,
-                    bar_tops[idx] + 0.02 * vehicle_ticks[-1],
-                    automation_mode,
-                    ha="center",
-                    va="bottom",
-                    fontsize=10,
-                )
-
-        cycle_styles = [
-            ("L0/L5", "o", "-", "black"),
-            ("L4", "s", "--", "orange"),
+        utilization_curves = [
+            ("H2H vehicles", "h2h_utilization_pct", utilization_color),
+            ("Battery (cycles)", "battery_usage_pct", self.light_color_scheme["orange"]),
         ]
-        cycle_means = cycle_means.reindex(index=x_values, columns=[style[0] for style in cycle_styles])
-        for mode, marker, linestyle, color in cycle_styles:
-            ax_cycles.plot(
-                group_positions, cycle_means[mode], color=self.color_scheme[color],
-                marker=marker, markersize=4, linestyle=linestyle, linewidth=1.4,
-                label=f"Charging cycles ({mode})",
+        for label, column, color in utilization_curves:
+            ax_utilization.plot(
+                group_positions, plot_df[column], color=color,
+                marker="o", markersize=4, linestyle="-", linewidth=1.4,
+                label=label,
             )
 
-        ax.set_xlabel("Battery capacity [kWh]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Number of vehicles [thousand]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax.set_xticks(group_positions, [f"{x_value:g}" for x_value in x_values])
+        ax.set_xlabel("Battery capacity in kWh", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        ax.set_ylabel("Number of vehicles", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(3))
+        ax.set_xticks([l0_position, *group_positions], ["L0", *[f"{capacity:g}" for capacity in plot_df.index]])
         ax.tick_params(axis="x", pad=4)
         ax.set_ylim(bottom=0, top=vehicle_ticks[-1])
-        ax.set_yticks(vehicle_ticks, [f"{tick:g}" for tick in vehicle_ticks])
-        ax.tick_params(axis="both", labelsize=tick_font_size)
+        ax.set_yticks(vehicle_ticks)
+        ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.grid(True, axis="y", color="#D9D9D9", linewidth=0.8)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
+        gap_center = (l0_position + group_positions[0]) / 2
+        ax.plot([gap_center - .07, gap_center + .07], [0, 0], transform=ax.get_xaxis_transform(),
+                color="white", linewidth=1.5, solid_capstyle="butt", clip_on=False, zorder=3)
+        # Interrupt the grid lines at the axis break as well.
+        ax.axvspan(gap_center - .07, gap_center + .07, color="white", linewidth=0, zorder=.9)
 
-        ax_cycles.set_ylabel(
-            "Equivalent full charging cycles\n" r"[cycles/(vehicle $\cdot$ day)]", fontsize=AXIS_LABEL_FONT_SIZE
-        )
-        ax_cycles.set_ylim(bottom=0)
-        _align_secondary_yaxis_ticks(ax, ax_cycles)
-        ax_cycles.tick_params(axis="y", labelsize=tick_font_size)
-        ax_cycles.spines["top"].set_visible(False)
+        ax_utilization.set_ylabel("Utilization in %", fontsize=AXIS_LABEL_FONT_SIZE, color=utilization_color)
+        max_usage = max(100, 1.05 * plot_df.battery_usage_pct.max())
+        usage_step = 5 * math.ceil(max_usage / (5 * (len(vehicle_ticks) - 1)))
+        usage_ticks = np.arange(len(vehicle_ticks)) * usage_step
+        ax_utilization.set_ylim(0, usage_ticks[-1])
+        ax_utilization.set_yticks(usage_ticks)
+        ax_utilization.tick_params(axis="y", labelsize=TICK_LABEL_FONT_SIZE, colors=utilization_color)
+        ax_utilization.spines["top"].set_visible(False)
+        ax_utilization.spines["bottom"].set_visible(False)
+        ax_utilization.spines["right"].set_color(utilization_color)
 
         bar_entries = [(label.removesuffix(" vehicles"), [color]) for _, label, color in stack_config]
-        line_entries = [(mode, self.color_scheme[color], linestyle, marker)
-                        for mode, marker, linestyle, color in cycle_styles]
-        legend_box = _bar_and_line_legend_box("Vehicle count", bar_entries, "Charging cycles", line_entries)
+        line_entries = [(label, color, "-", "o") for label, _, color in utilization_curves]
+        legend_box = _bar_and_line_legend_box(
+            "Vehicle count", bar_entries, "Utilization", line_entries, line_spacing=110,
+            heading_renderer=fig.canvas.get_renderer(),
+        )
         fig.tight_layout()
         fig.subplots_adjust(left=0.10, right=0.86, bottom=0.28)
         fig.canvas.draw()
@@ -1970,11 +1992,23 @@ class ResultsPlotter:
         bottom_shift = (legend_top + 6.44 * points_to_pixels - label_bottom) / fig.bbox.height
         fig.subplots_adjust(bottom=fig.subplotpars.bottom + bottom_shift)
         fig.canvas.draw()
-        chart_bounds = matplotlib_bbox.union([axis.get_tightbbox(renderer) for axis in (ax, ax_cycles)])
+        curve_paths = [line.get_path().transformed(line.get_transform()) for line in ax_utilization.lines]
+        for label, bottom, top in d2h_labels:
+            box = label.get_bbox_patch().get_window_extent(renderer).padded(2)
+            lower, upper = ax.transData.transform([(0, bottom), (0, top)])[:, 1]
+            for shift in (0, 10, 16, 22, -10, -16, -22, 28, -28):
+                shifted = box.translated(0, shift * points_to_pixels)
+                if (lower <= shifted.y0 and shifted.y1 <= upper
+                        and not any(path.intersects_bbox(shifted, filled=False) for path in curve_paths)):
+                    label.set_transform(offset_copy(ax.transData, fig=fig, y=shift, units="points"))
+                    break
+        chart_bounds = matplotlib_bbox.union([axis.get_tightbbox(renderer) for axis in (ax, ax_utilization)])
         horizontal_shift = (fig.bbox.width - chart_bounds.x0 - chart_bounds.x1) / (2 * fig.bbox.width)
         ax.set_position(ax.get_position().translated(horizontal_shift, 0))
         legend = AnchoredOffsetbox(loc="lower center", child=legend_box, frameon=False, pad=0,
-                                  borderpad=0, bbox_to_anchor=(.5, legend_bottom / fig.bbox.height),
+                                  borderpad=0,
+                                  bbox_to_anchor=((ax.get_position().x0 + ax.get_position().x1) / 2,
+                                                  legend_bottom / fig.bbox.height),
                                   bbox_transform=fig.transFigure)
         legend.set_in_layout(False)
         ax.add_artist(legend)
@@ -2004,58 +2038,42 @@ class ResultsPlotter:
 
     def _plot_mean_grid_utilization_charging_power(self, results_df, min_soc_val):
         self._plot_mean_grid_utilization(
-            results_df, "charging_power", "Charging power [kW]",
+            results_df, "charging_power", "Charging power in kW",
             "mean_grid_utilization_by_total_connection_charging_power",
         )
 
     def _annotate_grid_utilization(self, ax, scenario_df):
-        """Label L5 groups, L4 extremes, and L0 400 kWh charging-power examples."""
+        """Label the L0 and L5 battery groups and the two L4 extremes."""
+        groups = scenario_df[scenario_df.automation_mode.isin(["L0", "L5"])]
+        endpoints = groups.sort_values("charging_power", kind="stable").drop_duplicates(
+            ["automation_mode", "truck_battery_capacity_kwh"], keep="last",
+        )
+        l4 = scenario_df[scenario_df.automation_mode.eq("L4")]
+        extremes = pd.concat([
+            l4.sort_values(["mean_grid_utilization_pct", "total_connection_gw"], ascending=[False, True]).head(1),
+            l4.sort_values(["total_connection_gw", "mean_grid_utilization_pct"], ascending=[False, True]).head(1),
+        ]).drop_duplicates()
         labels = []
-        l5 = scenario_df[scenario_df["automation_mode"].eq("L5")]
-        for capacity, group in l5.groupby("truck_battery_capacity_kwh", sort=True):
-            endpoint = group.sort_values("charging_power", kind="stable").iloc[-1]
-            labels.append((endpoint, f"L5: {capacity:g} kWh"))
-        for mode in ["L4", "L0"]:
-            group = scenario_df[scenario_df["automation_mode"].eq(mode)].reset_index(drop=True)
-            if group.empty:
-                continue
-            if mode == "L0":
-                selected = []
-                for power in [200, 1000]:
-                    matches = group.index[
-                        group["truck_battery_capacity_kwh"].eq(400)
-                        & group["charging_power"].eq(power)
-                    ]
-                    if matches.empty:
-                        print(f"Skipping L0 callout: no 400 kWh / {power} kW scenario.")
-                    else:
-                        selected.append(matches[0])
-            else:
-                upper_left = group.sort_values(
-                    ["mean_grid_utilization_pct", "total_connection_gw"],
-                    ascending=[False, True], kind="stable",
-                ).index[0]
-                rightmost = group.sort_values(
-                    ["total_connection_gw", "mean_grid_utilization_pct"],
-                    ascending=[False, True], kind="stable",
-                ).index[0]
-                selected = list(dict.fromkeys([upper_left, rightmost]))
-            for index in selected:
-                example = group.loc[index]
-                text = (f"{mode}: {example.truck_battery_capacity_kwh:g} kWh battery"
-                        f"\n{example.charging_power:g} kW charging")
-                labels.append((example, text))
-                # Selected L0 points can be hidden by almost coincident L5 points.
-                color = self.color_scheme["orange" if mode == "L4" else "blue_primary"]
-                ax.scatter(
-                    [example.total_connection_gw], [example.mean_grid_utilization_pct],
-                    s=[260 * example.charging_power / scenario_df["charging_power"].max()],
-                    color=_battery_capacity_colors(
-                        color, [example.truck_battery_capacity_kwh],
-                        scenario_df["truck_battery_capacity_kwh"].min(),
-                        scenario_df["truck_battery_capacity_kwh"].max(),
-                    ), edgecolors="white", linewidths=0.35, zorder=4,
-                )
+        for capacity, group in endpoints.groupby("truck_battery_capacity_kwh"):
+            anchor = group.sort_values("mean_grid_utilization_pct", kind="stable").iloc[0]
+            modes = "/".join(sorted(group.automation_mode))
+            labels.append((f"{modes}: {capacity:g} kWh", anchor.total_connection_gw, anchor.mean_grid_utilization_pct))
+        for row in extremes.itertuples():
+            labels.append((f"L4: {row.truck_battery_capacity_kwh:g} kWh battery\n{row.charging_power:g} kW charging",
+                           row.total_connection_gw, row.mean_grid_utilization_pct))
+        labels.sort(key=lambda label: label[2])
+
+        # Selected L0 points can be hidden by almost coincident L5 points.
+        l0 = endpoints[endpoints.automation_mode.eq("L0")]
+        if not l0.empty:
+            ax.scatter(
+                l0.total_connection_gw, l0.mean_grid_utilization_pct,
+                s=260 * l0.charging_power / scenario_df.charging_power.max(),
+                color=_battery_capacity_colors(
+                    self.color_scheme["blue_primary"], l0.truck_battery_capacity_kwh,
+                    scenario_df.truck_battery_capacity_kwh.min(), scenario_df.truck_battery_capacity_kwh.max(),
+                ), edgecolors="white", linewidths=0.35, zorder=4,
+            )
 
         # Resolve label boxes in display coordinates after the axes layout is final.
         fig = ax.figure
@@ -2070,112 +2088,46 @@ class ResultsPlotter:
                     point[0] + radius, point[1] + radius,
                 ))
         occupied = []
-        annotations = {}
-        for row, text in labels:
+        leaders = []
+        candidates = [
+            (x, y)
+            for y in (-10, -14, -20, -27, -38, -54, -74, -98)
+            for x in (0, -12, 12, -24, 24, -36, 36, -48, 48, -56, 56, -72, 72, -90, 90)
+        ]
+        arrow_style = dict(arrowstyle="-", color="black", linestyle=":", linewidth=0.7, shrinkA=3, shrinkB=7)
+        for text, x, y in labels:
+            point = (x, y)
+            display_point = ax.transData.transform(point)
             annotation = ax.annotate(
-                text, xy=(row.total_connection_gw, row.mean_grid_utilization_pct),
-                xytext=(18, -24), textcoords="offset points",
-                ha="left", va="center", fontsize=LEGEND_FONT_SIZE, color="black",
+                text, xy=point,
+                xytext=(0, -14), textcoords="offset points",
+                ha="center", va="top", fontsize=LEGEND_FONT_SIZE, color="black",
                 bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.95),
-                arrowprops=dict(arrowstyle="-", color="black", linestyle=":", linewidth=0.7, shrinkA=3, shrinkB=7),
+                arrowprops=arrow_style,
                 zorder=5,
             )
-            annotations[text] = annotation
-            if (row.automation_mode == "L0" and row.truck_battery_capacity_kwh == 400
-                    and row.charging_power == 1000):
-                annotation.set_anncoords("data")
-                annotation.set_position((4, 20))
-                annotation.set_ha("center")
-                fig.canvas.draw()
-                occupied.append(annotation.get_bbox_patch().get_window_extent(renderer).padded(5).frozen())
-                continue
-            candidates = [(18, -24), (18, -42), (18, 24), (18, 42),
-                          (45, -12), (45, 35), (75, -25), (75, 45),
-                          (-90, -30), (-90, 30), (110, -45), (110, 60),
-                          (100, 0), (150, 0), (200, 0), (160, 20), (160, 70),
-                          (-130, -45), (-160, 30), (-180, -70),
-                          (18, 65), (18, 85), (18, -65), (18, -85)]
             best = None
             for offset in candidates:
                 annotation.set_position(offset)
-                fig.canvas.draw()
+                annotation.update_positions(renderer)
                 annotation.update_bbox_position_size(renderer)
                 box = annotation.get_bbox_patch().get_window_extent(renderer).padded(5).frozen()
                 outside = not (ax.bbox.contains(box.x0, box.y0) and ax.bbox.contains(box.x1, box.y1))
-                leader = MplPath([
-                    ax.transData.transform((row.total_connection_gw, row.mean_grid_utilization_pct)),
-                    ((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2),
-                ])
-                score = (1000 * outside + 100 * sum(box.overlaps(other) for other in occupied)
+                label_top = ((box.x0 + box.x1) / 2, box.y1)
+                leader = MplPath([display_point, label_top])
+                score = (10_000 * outside + 1000 * sum(box.overlaps(other) for other in occupied)
                          + 100 * sum(leader.intersects_bbox(other, filled=True) for other in occupied)
+                         + 100 * sum(other.intersects_bbox(box, filled=True) for other in leaders)
                          + 10 * sum(box.overlaps(other) for other in point_boxes)
-                         + np.hypot(*offset) / 100)
+                         + 10 * sum(leader.intersects_path(other, filled=False) for other in leaders)
+                         + sum(leader.intersects_bbox(other, filled=True)
+                               for other in point_boxes if not other.contains(*display_point))
+                         + (abs(offset[0]) + 0.4 * abs(offset[1])) / 20)
                 if best is None or score < best[0]:
-                    best = (score, offset, box)
+                    best = (score, offset, box, leader)
             annotation.set_position(best[1])
-            fig.canvas.draw()
-            annotation.update_bbox_position_size(renderer)
-            occupied.append(annotation.get_bbox_patch().get_window_extent(renderer).padded(5).frozen())
-
-        fixed = annotations.get("L0: 400 kWh battery\n1000 kW charging")
-        l5_400 = annotations.get("L5: 400 kWh")
-        if fixed is not None and l5_400 is not None:
-            self._clear_grid_utilization_label_crossing(ax, fixed, l5_400)
-
-    @staticmethod
-    def _clear_grid_utilization_label_crossing(ax, fixed, movable):
-        """Move the L5 label left only if the fixed L0 leader crosses its text box."""
-        fig = ax.figure
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-        leader = fixed.arrow_patch.get_path().transformed(fixed.arrow_patch.get_transform())
-        original_x, original_y = movable.get_position()
-        box = movable.get_bbox_patch().get_window_extent(renderer).padded(3)
-        if not leader.intersects_bbox(box, filled=True):
-            return
-        other_boxes = [text.get_bbox_patch().get_window_extent(renderer).padded(3).frozen()
-                       for text in ax.texts if text is not movable and text.get_bbox_patch() is not None]
-        for shift in range(4, 125, 4):
-            shift_x = (ax.transData.inverted().transform((box.x0 - shift, box.y0))[0]
-                       - ax.transData.inverted().transform((box.x0, box.y0))[0]
-                       if movable.anncoords == "data" else -shift)
-            movable.set_position((original_x + shift_x, original_y))
-            fig.canvas.draw()
-            box = movable.get_bbox_patch().get_window_extent(renderer).padded(3)
-            if (not leader.intersects_bbox(box, filled=True)
-                    and not any(box.overlaps(other) for other in other_boxes)
-                    and ax.bbox.contains(box.x0, box.y0) and ax.bbox.contains(box.x1, box.y1)):
-                return
-        movable.set_position((original_x, original_y))
-        warnings.warn("Could not clear the L5 400 kWh label from the fixed L0 leader.")
-
-    def _position_grid_utilization_labels(self, ax, network_capacities):
-        """Apply approved publication positions after automatic annotation layout."""
-        fig = ax.figure
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-        # Apply publication positions after automatic placement so they remain stable.
-        for annotation in ax.texts:
-            text = annotation.get_text()
-            if text not in GRID_UTILIZATION_LABEL_POSITIONS:
-                continue
-            box = annotation.get_bbox_patch().get_window_extent(renderer)
-            x, y = ax.transData.inverted().transform(((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2))
-            position = GRID_UTILIZATION_LABEL_POSITIONS[text]
-            if position.get("at_network_capacity"):
-                x = min(network_capacities.values())
-            else:
-                x = position.get("x", x) + position.get("dx", 0)
-            y += position.get("dy", 0)
-            annotation.set_anncoords("data")
-            annotation.set_position((x, y))
-            annotation.set_ha("center")
-            annotation.set_va("center")
-        fixed = next((text for text in ax.texts
-                      if text.get_text() == "L0: 400 kWh battery\n1000 kW charging"), None)
-        movable = next((text for text in ax.texts if text.get_text() == "L5: 400 kWh"), None)
-        if fixed is not None and movable is not None:
-            self._clear_grid_utilization_label_crossing(ax, fixed, movable)
+            occupied.append(best[2])
+            leaders.append(best[3])
 
     def _network_grid_connection_capacities(self, scenario_ids) -> dict[str, float]:
         """Return existing graph capacity in GW for each represented network."""
@@ -2229,7 +2181,7 @@ class ResultsPlotter:
         for title, handles, handlelength in [
             *extra_groups,
             *([("Automation level", automation_handles, 1.2)] if show_automation else []),
-            ("Battery capacity [kWh]", battery_handles, 0.8),
+            ("Battery capacity in kWh", battery_handles, 0.8),
             (size_label, size_handles, 1.6),
         ]:
             legends.append(fig.legend(
@@ -2316,8 +2268,8 @@ class ResultsPlotter:
         ax.set_xticks(x_ticks)
         ax.set_ylim(0, y_ticks[-1])
         ax.set_yticks(y_ticks)
-        ax.set_xlabel("Total grid connection [GW]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Mean charging point utilization [%]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Total grid connection in GW", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        ax.set_ylabel("Mean grid utilization in %", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.grid(True, color="#D9D9D9", linewidth=0.8, zorder=0)
         ax.spines["top"].set_visible(False)
@@ -2328,7 +2280,6 @@ class ResultsPlotter:
         )
 
         self._annotate_grid_utilization(ax, scenario_df)
-        self._position_grid_utilization_labels(ax, network_capacities)
         fig.canvas.draw()
         chart_bounds = ax.get_tightbbox(fig.canvas.get_renderer()).transformed(fig.transFigure.inverted())
         horizontal_shift = (1 - chart_bounds.x0 - chart_bounds.x1) / 2
@@ -2400,8 +2351,8 @@ class ResultsPlotter:
         capacities = sorted(plot_df["truck_battery_capacity_kwh"].unique())
         min_capacity = min(capacities)
         max_capacity = max(capacities)
-        ax.set_xlabel("Battery capacity [kWh]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Equivalent full charging cycles\n[cycles/(vehicle·day)]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Battery capacity in kWh", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        ax.set_ylabel("Equivalent full charging cycles\nin cycles/(vehicle·day)", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.set_ylim(bottom=0)
         ax.grid(True, color="#D9D9D9", linewidth=0.8)
@@ -2427,7 +2378,7 @@ class ResultsPlotter:
             results_df,
             min_soc_val,
             x_col="charging_power",
-            x_label="Charging power [kW]",
+            x_label="Charging power in kW",
             output_stem="available_storage_capacity_by_charging_power",
         )
 
@@ -2440,7 +2391,7 @@ class ResultsPlotter:
             results_df,
             min_soc_val,
             x_col="truck_battery_capacity_kwh",
-            x_label="Battery capacity [kWh]",
+            x_label="Battery capacity in kWh",
             output_stem="available_storage_capacity_by_battery_capacity",
         )
 
@@ -2551,8 +2502,8 @@ class ResultsPlotter:
                 )
 
         ax.set_xlabel(x_label, fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Average available storage [GWh]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax_capacity.set_ylabel("Total systemic battery capacity [GWh]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Average available storage in GWh", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_capacity.set_ylabel("Total systemic battery capacity in GWh", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.set_xticks(group_positions)
         ax.set_xticklabels([f"{x_value:g}" for x_value in x_values], fontsize=TICK_LABEL_FONT_SIZE)
         ax.tick_params(axis="x", pad=4)
@@ -2593,6 +2544,7 @@ class ResultsPlotter:
         plot_calls = [
             self._plot_marginal_opex_reduction_by_battery_capacity,
             self._plot_marginal_opex_reduction_by_battery_capacity_equal_energy_price,
+            self._plot_marginal_opex_reduction_by_battery_capacity_panels,
             self._plot_long_haul_marginal_opex_reduction_by_battery_capacity,
             self._plot_marginal_opex_reduction_by_charging_power,
             self._plot_opex_components_by_battery_capacity,
@@ -2620,7 +2572,42 @@ class ResultsPlotter:
                                          "long_haul_evaluation_results.parquet"))
         self._plot_marginal_battery_cost_reduction("long_haul_marginal_opex_reduction_by_battery_capacity", long_runs)
 
+    def _plot_marginal_opex_reduction_by_battery_capacity_panels(self, costs_df, min_soc_val=None) -> None:
+        fig, axes = plt.subplots(1, 2, figsize=DOUBLE_COLUMN_TALL_FIGURE_SIZE, sharey=True)
+        try:
+            # System delay callout on the left, battery price explanation on the right.
+            # Both cost change labels sit left of the steep L0 curves, where the right panel is empty.
+            right_price_callouts = [("L0", 260, 215, "left", True), ("L4", 330, 300, "left", False)]
+            for ax, equal_energy_price, title in [(axes[0], False, "Market energy prices"),
+                                                  (axes[1], True, "Equal energy prices")]:
+                legend = _draw_marginal_battery(
+                    ax, *self._marginal_battery_curves(equal_energy_price=equal_energy_price),
+                    price_callouts=right_price_callouts if equal_energy_price else [],
+                    delay_callout=not equal_energy_price)
+                ax.set_title(title, fontsize=AXIS_LABEL_FONT_SIZE, pad=8)
+            axes[1].set_ylabel("")
+            fig.legend(*legend, frameon=False, fontsize=LEGEND_FONT_SIZE, ncol=2,
+                       loc="lower center", bbox_to_anchor=(.5, .01))
+            fig.subplots_adjust(left=.12, right=.98, bottom=.3, top=.93, wspace=.15)
+            fig.subplots_adjust(bottom=.26)
+            self._save_publication_figure(fig, self.costs_plots_dir / "marginal_opex_reduction_by_battery_capacity_panels")
+        finally:
+            plt.close(fig)
+
     def _plot_marginal_battery_cost_reduction(self, output_stem, long_runs=None, *, equal_energy_price=False) -> None:
+        # The long-haul battery cost bands sit lower, so its labels use the free space around them.
+        layout = {} if long_runs is None else dict(
+            price_callouts=[("L0", 450, 450, "center", True), ("L4", 820, 820, "center", False)],
+            label_fractions=(.48, .66, .48),
+        )
+        fig = _marginal_battery_figure(*self._marginal_battery_curves(long_runs, equal_energy_price=equal_energy_price),
+                                       **layout)
+        try:
+            self._save_publication_figure(fig, self.costs_plots_dir / output_stem)
+        finally:
+            plt.close(fig)
+
+    def _marginal_battery_curves(self, long_runs=None, *, equal_energy_price=False):
         from eathlete.fleet_simulation.postprocessing.processing.evaluation_processing import marginal_battery_scenarios
 
         scenarios = marginal_battery_scenarios(self.evaluation_df, long_runs,
@@ -2638,22 +2625,26 @@ class ResultsPlotter:
             raise ValueError("Battery investment needs positive, finite truck counts.")
         mean_costs = scenarios.groupby(
             ["automation_mode", "truck_battery_capacity_kwh"], as_index=False,
-        )[["total_opex", "total_num_trucks"]].mean()
+        )[["total_opex", "opex_without_system_delay", "total_num_trucks"]].mean()
         operating = {}
         for mode in ("L0", "L4", "L5"):
             points = mean_costs[mean_costs.automation_mode.eq(mode)].sort_values("truck_battery_capacity_kwh")
-            savings = _interval_cost_savings(points, ["total_opex"])
+            savings = _interval_cost_savings(points, ["total_opex", "opex_without_system_delay"])
             capacity, annual = _extend_marginal_curve(savings.index, savings.total_opex / 1e6)
             operating[mode] = capacity, annual
+            if mode == "L0":
+                operating["L0 without system delay"] = _extend_marginal_curve(
+                    savings.index, savings.opex_without_system_delay / 1e6)
         fleet_table = mean_costs.pivot(index="truck_battery_capacity_kwh", columns="automation_mode",
                                        values="total_num_trucks").sort_index()
         if fleet_table[["L0", "L4", "L5"]].isna().any().any():
             raise ValueError("Investment curves require fleet counts at matching capacities for all modes.")
         known = fleet_table.index.to_numpy(dtype=float)
         fleet_midpoints = (known[:-1] + known[1:]) / 2
-        fleets = {"L0/L5": (fleet_table["L0"] + fleet_table["L5"]) / 2,
-                  "L4": fleet_table["L4"]}
-        groups = {"L0/L5": "#8E8E8E", "L4": COLORS["orange"]}
+        # The full-fleet L0 investment uses the KBA truck stock; long-haul keeps the allocated fleet.
+        l0_fleet = fleet_table["L0"] if long_runs is not None else pd.Series(NUM_MANUAL_TRUCKS, fleet_table.index)
+        fleets = {"L0": l0_fleet, "L4": fleet_table["L4"]}
+        groups = {"L0": "#8E8E8E", "L4": COLORS["orange"]}
         boundaries = {}
         for price in (BATTERY_COST_EUR_PER_KWH, BATTERY_COST_SENSITIVITY_EUR_PER_KWH):
             for mode, fleet_counts in fleets.items():
@@ -2662,11 +2653,7 @@ class ResultsPlotter:
                 interval_fleet = (fleet[:-1] + fleet[1:]) / 2
                 investment = interval_fleet * price / BATTERY_LIFETIME_YEARS / 1e6
                 battery_capacity, boundaries[mode, price] = _extend_marginal_curve(fleet_midpoints, investment)
-        fig = _marginal_battery_figure(operating, battery_capacity, boundaries, groups, fleet_midpoints)
-        try:
-            self._save_publication_figure(fig, self.costs_plots_dir / output_stem)
-        finally:
-            plt.close(fig)
+        return operating, battery_capacity, boundaries, groups, fleet_midpoints
 
     def _plot_marginal_opex_reduction_by_charging_power(self, costs_df, min_soc_val=None) -> None:
         """Interval-average savings per kW at interval midpoints; hub peak load at the simulated powers."""
@@ -2716,10 +2703,11 @@ class ResultsPlotter:
                     label=f"{mode} average peak load",
                 ))
             ax.axhline(0, color="#B0B0B0", linewidth=.7)
-            ax.set_xlabel("Charging power per charger [kW]", fontsize=AXIS_LABEL_FONT_SIZE)
-            ax.set_ylabel("Marginal OpEx savings\n[million EUR/($\\mathrm{a}\\cdot\\mathrm{kW}$)]",
+            ax.set_xlabel("Charging power per charger in kW", fontsize=AXIS_LABEL_FONT_SIZE)
+            ax.set_ylabel("Marginal OpEx savings\nin EUR/($\\mathrm{a}\\cdot\\mathrm{kW}$)",
                           fontsize=AXIS_LABEL_FONT_SIZE)
-            peak_ax.set_ylabel("Average peak load per hub [MW]", fontsize=AXIS_LABEL_FONT_SIZE)
+            ax.yaxis.set_major_formatter(_axis_multiplier(6))
+            peak_ax.set_ylabel("Average peak load per hub in MW", fontsize=AXIS_LABEL_FONT_SIZE)
             ax.set_ylim(bottom=0)
             peak_ax.set_ylim(bottom=0)
             _align_secondary_yaxis_ticks(ax, peak_ax)
@@ -2743,12 +2731,15 @@ class ResultsPlotter:
                     x = line.get_xdata()
                     label_x = x[0] + fraction * (x[-1] - x[0])
                     label_y = np.interp(label_x, x, line.get_ydata())
-                    axis.annotate(mode, xy=(label_x, label_y), xytext=(0, 8),
-                                  textcoords="offset points", ha="center", va="bottom",
+                    # The L5 peak load runs just below L0, so its label sits below the line.
+                    below = axis is peak_ax and mode == "L5"
+                    # Draw on the front axis so its grid lines never cross the labels.
+                    ax.annotate(mode, xy=(label_x, label_y), xycoords=axis.transData, xytext=(0, -8 if below else 8),
+                                  textcoords="offset points", ha="center", va="top" if below else "bottom",
                                   color=line.get_color(), fontsize=10, fontweight="bold",
                                   fontfamily="DejaVu Serif", usetex=False, zorder=5,
                                   bbox=dict(facecolor="white", edgecolor="none", pad=1))
-            fig.subplots_adjust(left=.15, right=.85, bottom=.22, top=.96)
+            fig.subplots_adjust(left=.15, right=.85, bottom=.22, top=.94)
             self._save_publication_figure(fig, self.costs_plots_dir / "marginal_opex_reduction_by_charging_power")
         finally:
             plt.close(fig)
@@ -2943,7 +2934,8 @@ class ResultsPlotter:
 
         max_opex = max(max_opex, max(total_bar_tops))
 
-        ax.set_ylabel("OpEx [billion EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE + 1)
+        ax.set_ylabel("OpEx in EUR/a", fontsize=AXIS_LABEL_FONT_SIZE + 1)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.set_xticks(group_positions)
         ax.set_xticklabels(automation_modes)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE + 1)
@@ -3008,7 +3000,7 @@ class ResultsPlotter:
             costs_df,
             min_soc_val,
             x_col="charging_power",
-            x_label="Charging power [kW]",
+            x_label="Charging power in kW",
             output_stem="opex_components_by_charging_power",
             bar_width=0.22,
             percentage_font_size=9,
@@ -3024,7 +3016,7 @@ class ResultsPlotter:
             costs_df,
             min_soc_val,
             x_col="truck_battery_capacity_kwh",
-            x_label="Battery capacity [kWh]",
+            x_label="Battery capacity in kWh",
             output_stem="opex_components_by_battery_capacity",
             bar_width=0.22,
             percentage_font_size=9,
@@ -3034,7 +3026,7 @@ class ResultsPlotter:
     def _plot_opex_components_by_battery_capacity_panels(self, costs_df, min_soc_val) -> None:
         self._plot_opex_components(
             costs_df, min_soc_val,
-            x_col="truck_battery_capacity_kwh", x_label="Battery capacity [kWh]",
+            x_col="truck_battery_capacity_kwh", x_label="Battery capacity in kWh",
             output_stem="opex_components_by_battery_capacity_panels", panels=True,
         )
 
@@ -3065,7 +3057,8 @@ class ResultsPlotter:
         fig, ax_orders = plt.subplots(figsize=self.infrastructure_figure_size)
         ax_costs = ax_orders.twinx()
         ax_yearly = ax_orders.twinx()
-        ax_yearly.spines["right"].set_position(("outward", 58))
+        yearly_axis_offset = 58
+        ax_yearly.spines["right"].set_position(("outward", yearly_axis_offset))
         x_values = plot_df["route_length_km"].to_numpy(dtype=float)
         bar_width = bin_width_km * 0.78
         l4_bars = ax_orders.bar(
@@ -3120,25 +3113,24 @@ class ResultsPlotter:
         cost_limit = cost_tick_step * tick_intervals_per_side
         ax_costs.set_ylim(-cost_limit, cost_limit)
         ax_costs.set_yticks(signed_tick_indexes * cost_tick_step)
-        ax_costs.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
 
         max_yearly_magnitude = float(np.nanmax(np.abs(plot_df["yearly_cost_advantage_mn_eur"])))
         yearly_tick_step = _round_up_axis_step(max_yearly_magnitude / tick_intervals_per_side)
         yearly_limit = yearly_tick_step * tick_intervals_per_side
         ax_yearly.set_ylim(-yearly_limit, yearly_limit)
         ax_yearly.set_yticks(signed_tick_indexes * yearly_tick_step)
-        ax_yearly.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
 
         ax_orders.set_xlim(left=lower_edge, right=upper_edge)
         ax_orders.set_xticks(bin_edges)
-        ax_orders.set_xticklabels([f"{value:g}" for value in bin_edges], rotation=45, ha="right", fontsize=TICK_LABEL_FONT_SIZE)
+        _format_axis_thousands(ax_orders.xaxis)
+        plt.setp(ax_orders.get_xticklabels(), rotation=45, ha="right", fontsize=TICK_LABEL_FONT_SIZE)
         ax_orders.axhline(0, color=self.color_scheme["gray_dark"], linewidth=0.8)
         ax_orders.xaxis.set_ticks_position("bottom")
-        ax_orders.set_xlabel("Region-to-region route length [km]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_orders.set_xlabel("Region-to-region route length in km", fontsize=AXIS_LABEL_FONT_SIZE)
         ax_orders.xaxis.set_label_coords(0.5, -0.14)
-        ax_orders.set_ylabel("Orders with cost advantage [million orders/a]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax_costs.set_ylabel("Average cost advantage [EUR/order]", fontsize=AXIS_LABEL_FONT_SIZE, color=self.color_scheme["black"])
-        ax_yearly.set_ylabel("Yearly cost advantage [million EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE, color=self.color_scheme["black"])
+        ax_orders.set_ylabel("Orders with cost advantage in orders/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_costs.set_ylabel("Average cost advantage in EUR/order", fontsize=AXIS_LABEL_FONT_SIZE, color=self.color_scheme["black"])
+        ax_yearly.set_ylabel("Yearly cost advantage in EUR/a", fontsize=AXIS_LABEL_FONT_SIZE, color=self.color_scheme["black"])
         ax_costs.spines["right"].set_color(self.color_scheme["black"])
         ax_yearly.spines["right"].set_color(self.color_scheme["black"])
         ax_orders.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
@@ -3150,7 +3142,13 @@ class ResultsPlotter:
             axis.tick_params(axis="both", colors=self.color_scheme["black"])
             for spine in axis.spines.values():
                 spine.set_color(self.color_scheme["black"])
-            axis.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{abs(value):g}"))
+        ax_costs.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{abs(value):g}"))
+        ax_orders.yaxis.set_major_formatter(_axis_multiplier(6, lambda value, _: f"{abs(value):g}"))
+        ax_yearly.yaxis.set_major_formatter(_axis_multiplier(6, lambda value, _: f"{abs(value):g}"))
+        ax_yearly.yaxis.set_offset_position("right")
+        yearly_multiplier = ax_yearly.yaxis.get_offset_text()
+        yearly_multiplier.set_transform(offset_copy(yearly_multiplier.get_transform(), fig=fig,
+                                                    x=yearly_axis_offset, units="points"))
         ax_orders.axhspan(-order_limit, 0, facecolor="#F2F2F2", edgecolor="none", zorder=-1)
         for label, y_position in (("L4 advantage", 0.95), ("L0 advantage", 0.05)):
             ax_yearly.text(
@@ -3447,8 +3445,9 @@ class ResultsPlotter:
                     fontsize=10,
                 )
 
-        ax_cost.set_ylabel("Long-haul OpEx\n[billion EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=7)
-        ax_cost.set_xlabel("Battery capacity [kWh]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=2)
+        ax_cost.set_ylabel("Long-haul OpEx\nin EUR/a", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=7)
+        ax_cost.yaxis.set_major_formatter(_axis_multiplier(9))
+        ax_cost.set_xlabel("Battery capacity in kWh", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=2)
         ax_cost.set_xticks(group_positions, [f"{x_value:g}" for x_value in x_values])
         ax_cost.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax_cost.tick_params(axis="x", labelbottom=True, bottom=True)
@@ -3489,13 +3488,13 @@ class ResultsPlotter:
             )
             totals = interaction_values + no_interaction_values
             max_order_total = max(max_order_total, float(totals.max()))
-        ax_orders.set_ylabel("Long-haul orders\n[million orders/a]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=7)
+        ax_orders.set_ylabel("Long-haul orders\nin orders/a", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=7)
         ax_orders.yaxis.label.set_bbox(
             {"facecolor": "white", "edgecolor": "none", "alpha": 0.95, "pad": 2}
         )
         ax_orders.yaxis.label.set_zorder(5)
         ax_orders.set_ylim(bottom=-max_order_total * 1.18 if max_order_total else -1, top=0)
-        ax_orders.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{abs(value):g}"))
+        ax_orders.yaxis.set_major_formatter(_axis_multiplier(6, lambda value, _: f"{abs(value):g}"))
         ax_orders.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax_orders.tick_params(axis="x", top=True, bottom=False, labeltop=False, labelbottom=False)
         ax_orders.grid(True, axis="y", color="#D9D9D9", linewidth=0.8)
@@ -3516,7 +3515,7 @@ class ResultsPlotter:
             loc="lower center",
             bbox_to_anchor=(0.5, 0.02),
         )
-        fig.subplots_adjust(left=0.04, right=0.98, top=0.96, bottom=0.22)
+        fig.subplots_adjust(left=0.04, right=0.98, top=0.94, bottom=0.22)
 
         output_base = self.costs_plots_dir / "long_haul_costs_by_battery_capacity"
         self._save_publication_figure(fig, output_base)
@@ -3531,7 +3530,7 @@ class ResultsPlotter:
             costs_df,
             min_soc_val,
             x_col="truck_battery_capacity_kwh",
-            x_label="Battery capacity [kWh]",
+            x_label="Battery capacity in kWh",
             output_stem="opex_components_by_battery_capacity_equal_energy_price",
         )
 
@@ -3620,7 +3619,8 @@ class ResultsPlotter:
                         ha="center", va="bottom", fontsize=10)
 
         ax.set_xlabel(x_label, fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("OpEx [billion EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("OpEx in EUR/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.set_xticks(group_positions)
         ax.set_xticklabels([f"{value:g}" for value in x_values])
         ax.tick_params(axis="x", pad=4)
@@ -3733,7 +3733,12 @@ class ResultsPlotter:
                 ax.grid(True, axis="y", color="#D9D9D9", linewidth=0.8)
                 ax.spines["top"].set_visible(False)
                 ax.spines["right"].set_visible(False)
-            axes[0].set_ylabel("OpEx [billion EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+            axes[0].set_ylabel("OpEx in EUR/a", fontsize=AXIS_LABEL_FONT_SIZE)
+            axes[0].yaxis.set_major_formatter(_axis_multiplier(9))
+            for panel in axes[1:]:
+                panel.yaxis.get_offset_text().set_visible(False)
+                panel.spines["left"].set_visible(False)
+                panel.tick_params(axis="y", left=False)
             fig.supxlabel(x_label, fontsize=AXIS_LABEL_FONT_SIZE, y=0.19)
             fig.legend(handles=legend_handles, frameon=False, ncol=3, fontsize=LEGEND_FONT_SIZE,
                        loc="lower center", bbox_to_anchor=(0.5, 0.02))
@@ -3804,7 +3809,8 @@ class ResultsPlotter:
                 )
 
         ax.set_xlabel(x_label, fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("OpEx [billion EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("OpEx in EUR/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.set_xticks(group_positions)
         ax.set_xticklabels([f"{x_value:g}" for x_value in x_values], fontsize=TICK_LABEL_FONT_SIZE)
         ax.tick_params(axis="x", pad=4)
@@ -3835,11 +3841,10 @@ class ResultsPlotter:
     # Calibration plots
 
     def plot_param_calibration_perspective(self) -> None:
-        """Export calibration plots for minimum SoC and optimization factors."""
+        """Export calibration plots for vehicle and charger opt factors."""
         calibration_opex_component_plots = [
-            ("min_soc", "Minimum SoC", "Minimum SoC"),
-            ("opt_vehicles", "Vehicle reduction factor", "Vehicle Reduction Factor"),
-            ("opt_chargers", "Charger reduction factor", "Charger Reduction Factor"),
+            ("opt_vehicles", "Fleet optimization factor", "Fleet optimization Factor"),
+            ("opt_chargers", "Charger optimization factor", "Charger optimization Factor"),
         ]
         for x_col, x_label, title_label in calibration_opex_component_plots:
             self._plot_calibration_opex_components(self.costs_df, x_col, x_label, title_label)
@@ -3849,8 +3854,6 @@ class ResultsPlotter:
         self._plot_empty_distance_by_opt_vehicles()
         self._plot_average_total_delay_by_optimization_factor()
         self._plot_average_unconnected_storage_by_optimization_factor()
-        self._plot_average_delay_and_storage_by_min_soc()
-        self._plot_average_delay_and_vehicle_utilization_by_min_soc()
 
     def _plot_calibration_opex_components(
             self,
@@ -4004,7 +4007,8 @@ class ResultsPlotter:
             plot_stacked_bar(float(group_positions[group_idx]), l4_by_x.loc[x_value])
 
         ax.set_xlabel(x_label, fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("OpEx [billion EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("OpEx in EUR/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.set_xticks(group_positions)
         ax.set_xticklabels(x_labels, fontsize=TICK_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
@@ -4127,7 +4131,8 @@ class ResultsPlotter:
             plot_stacked_bar(float(group_positions[group_idx]), l4_by_min_soc.loc[min_soc_val])
 
         ax.set_xlabel("Minimum SoC", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("OpEx [billion EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("OpEx in EUR/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         ax.set_xticks(group_positions)
         ax.set_xticklabels(x_labels, fontsize=TICK_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
@@ -4156,9 +4161,9 @@ class ResultsPlotter:
             costs_df,
             x_col="opt_chargers",
             y_col="opt_vehicles",
-            x_label="Charger reduction factor",
-            y_label="Vehicle reduction factor",
-            title="Total OpEx by Vehicle and Charger Reduction Factors",
+            x_label="Charger optimization factor",
+            y_label="Fleet optimization factor",
+            title="Total OpEx by Vehicle and Charger Optimization Factors",
             output_stem="total_opex_by_opt_vehicles_and_opt_chargers",
         )
 
@@ -4243,8 +4248,8 @@ class ResultsPlotter:
                         row_positions[start] - 0.5, row_positions[stop - 1] + 0.5),
             )
         ax.set_ylim(row_positions[0] - 0.5, row_positions[-1] + 0.5)
-        colorbar = fig.colorbar(image, ax=ax)
-        colorbar.set_label("Total OpEx [billion EUR/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        colorbar = fig.colorbar(image, ax=ax, format=_axis_multiplier(9))
+        colorbar.set_label("Total OpEx in EUR/a", fontsize=AXIS_LABEL_FONT_SIZE)
         colorbar.ax.tick_params(labelsize=TICK_LABEL_FONT_SIZE)
 
         ax.set_xlabel(x_label, fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
@@ -4402,8 +4407,9 @@ class ResultsPlotter:
                 ax.text(bar_center, label_y, automation_mode, ha="center", va="center", fontsize=9,
                         color=_bar_label_text_color(automation_colors[automation_mode]), zorder=10)
 
-        ax.set_xlabel("Charger reduction factor", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Total public chargers [thousand chargers]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Charger optimization factor", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        ax.set_ylabel("Total public chargers", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(3))
         ax.set_xticks(group_positions)
         ax.set_xticklabels([f"{x_value:g}" for x_value in x_values], fontsize=TICK_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
@@ -4438,13 +4444,13 @@ class ResultsPlotter:
         missing = [column for column in required if column not in self.evaluation_df]
         if missing:
             raise RuntimeError("Vehicle calibration plot requires updated evaluation: " + ", ".join(missing))
-        scenario_df = self._optimization_factor_calibration_scenarios(self.evaluation_df)
-        scenario_df = scenario_df[
-            scenario_df["opt_scenario"]
-            & self._matches_scenario_charger_default(scenario_df)
+        l4_df = self._optimization_factor_calibration_scenarios(
+            self.evaluation_df[self.evaluation_df["automation_mode"].eq("L4")]
+        )
+        l4_df = l4_df[
+            l4_df["opt_scenario"] & self._matches_scenario_charger_default(l4_df)
         ].copy()
-        scenario_df["h2h_vehicle_utilization"] = scenario_df["share_operation_time_h2h"] * 100
-        scenario_df["d2d_vehicle_utilization"] = scenario_df["share_operation_time_d2d"] * 100
+        l4_df["h2h_vehicle_utilization"] = l4_df["share_operation_time_h2h"] * 100
         metric_cols = [
             "num_h2h_trucks",
             "num_available_h2h_trucks",
@@ -4454,10 +4460,8 @@ class ResultsPlotter:
         ]
         vehicle_count_cols = ["num_available_h2h_trucks", "num_d2h_trucks", "num_d2d_trucks"]
         for col in vehicle_count_cols:
-            scenario_df[f"{col}_thousand"] = scenario_df[col] / 1_000
-        l4_df = scenario_df[
-            scenario_df["automation_mode"].eq("L4")
-        ].dropna(subset=["opt_vehicles", *metric_cols]).sort_values("opt_vehicles").copy()
+            l4_df[f"{col}_thousand"] = l4_df[col] / 1_000
+        l4_df = l4_df.dropna(subset=["opt_vehicles", *metric_cols]).sort_values("opt_vehicles")
         duplicate_l4_values = l4_df.loc[
             l4_df.duplicated(subset="opt_vehicles", keep=False), "opt_vehicles"
         ].dropna().unique()
@@ -4466,13 +4470,7 @@ class ResultsPlotter:
                 "vehicle_count_and_utilization_by_opt_vehicles has multiple L4 scenarios for opt_vehicles: "
                 + ", ".join(f"{value:g}" for value in sorted(duplicate_l4_values))
             )
-        reference_df = (
-            scenario_df[scenario_df["automation_mode"].isin(["L0", "L5"])]
-            .dropna(subset=metric_cols)
-            .sort_values("scenario_id")
-            .drop_duplicates(subset="automation_mode", keep="first")
-        )
-        if l4_df.empty and reference_df.empty:
+        if l4_df.empty:
             print("Skipping vehicle count calibration plot: no finite scenario results available.")
             return
 
@@ -4480,8 +4478,7 @@ class ResultsPlotter:
         if len(d2d_counts) > 1:
             raise ValueError("Vehicle calibration plot requires a constant D2D fleet across L4 scenarios.")
 
-        x_values = sorted(l4_df["opt_vehicles"].dropna().unique())
-        x_labels = ["None (L0)", *[f"{value:g}" for value in x_values], "None (L5)"]
+        x_labels = [f"{value:g}" for value in l4_df["opt_vehicles"]]
         group_positions = np.arange(len(x_labels))
         bar_width = 0.42
         stack_config = [
@@ -4494,10 +4491,7 @@ class ResultsPlotter:
         fig, ax = plt.subplots(figsize=self.infrastructure_figure_size)
         ax_utilization = ax.twinx()
         ax.set_axisbelow(True)
-        max_vehicle_count = max(
-            l4_df[stack_cols].sum(axis=1).max() if not l4_df.empty else 0,
-            reference_df[stack_cols].sum(axis=1).max() if not reference_df.empty else 0,
-        )
+        max_vehicle_count = l4_df[stack_cols].sum(axis=1).max()
         vehicle_axis_top = max_vehicle_count * 1.16
         legend_handles = [Patch(facecolor=color, edgecolor="white", label=label) for _, label, color in stack_config]
         utilization_handles = [
@@ -4515,12 +4509,10 @@ class ResultsPlotter:
 
         h2h_points = []
         fleet_points = []
-        segment_labels = []
+        bar_labels = []
 
         def plot_vehicle_bar(x_position: float, row: pd.Series) -> None:
-            show_numbers = row["automation_mode"] == "L4"
             bottom = 0.0
-            total = row[stack_cols].sum()
             for metric_col, _, color in stack_config:
                 value = row[metric_col]
                 ax.bar(
@@ -4531,7 +4523,7 @@ class ResultsPlotter:
                     color=color,
                     edgecolor="white",
                 )
-                if (show_numbers and metric_col != "num_d2d_trucks_thousand" and value > 0
+                if (metric_col != "num_d2d_trucks_thousand" and value > 0
                         and _bar_segment_label_fits(value, max(max_vehicle_count, 1) * 1.18)):
                     label_y = bottom + value / 2
                     number_label = ax.text(
@@ -4544,18 +4536,9 @@ class ResultsPlotter:
                         color=_bar_label_text_color(color),
                         zorder=10,
                     )
-                    segment_labels.append((number_label, bottom, value))
+                    bar_labels.append((number_label, [bottom + value * fraction
+                                                      for fraction in (0.5, 0.35, 0.65, 0.25, 0.75)]))
                 bottom += value
-            if total > 0:
-                ax.text(
-                    x_position,
-                    total + 0.02 * max(max_vehicle_count, 1),
-                    _format_thousands(total, decimals=1),
-                    ha="center",
-                    va="bottom",
-                    fontsize=9,
-                    zorder=10,
-                )
             if row["num_available_h2h_trucks"] > 0:
                 if row["num_h2h_trucks"] > row["num_available_h2h_trucks"]:
                     raise ValueError("Peak H2H use exceeds available fleet.")
@@ -4569,21 +4552,8 @@ class ResultsPlotter:
             if pd.notna(row["fleet_operational_utilization_pct"]):
                 fleet_points.append((x_position + 0.15, row["fleet_operational_utilization_pct"]))
 
-        for automation_mode, x_position in [("L0", group_positions[0]), ("L5", group_positions[-1])]:
-            mode_df = reference_df[reference_df["automation_mode"] == automation_mode]
-            if mode_df.empty:
-                print(f"Skipping {automation_mode} vehicle count comparison: no finite results available.")
-                continue
-            plot_vehicle_bar(float(x_position), mode_df.iloc[0])
-
-        l4_by_opt_vehicles = l4_df.set_index("opt_vehicles")
-        for group_idx, opt_vehicle_value in enumerate(x_values, start=1):
-            if opt_vehicle_value not in l4_by_opt_vehicles.index:
-                continue
-            plot_vehicle_bar(
-                float(group_positions[group_idx]),
-                l4_by_opt_vehicles.loc[opt_vehicle_value],
-            )
+        for x_position, (_, row) in zip(group_positions, l4_df.iterrows()):
+            plot_vehicle_bar(float(x_position), row)
 
         for points, color, marker in [
             (h2h_points, self.light_color_scheme["orange"], "o"),
@@ -4594,46 +4564,35 @@ class ResultsPlotter:
                 ax_utilization.plot(x, y, color=color, marker=marker, linestyle="-",
                                     linewidth=1.3, markersize=5, zorder=5)
 
-        # Move segment numbers away from the utilization curves at each bar.
-        for number_label, bottom, value in segment_labels:
-            label_x, label_y = number_label.get_position()
-            curve_heights = []
-            for points in (h2h_points, fleet_points):
-                if points:
-                    x, y = zip(*sorted(points))
-                    if x[0] <= label_x <= x[-1]:
-                        curve_heights.append(np.interp(label_x, x, y) / 100 * vehicle_axis_top)
-            if curve_heights and min(abs(label_y - height) for height in curve_heights) < vehicle_axis_top * 0.04:
-                candidates = [bottom + value * fraction for fraction in (0.35, 0.65, 0.25, 0.75)]
-                label_y = max(candidates, key=lambda candidate: min(
-                    abs(candidate - height) for height in curve_heights))
-                number_label.set_y(label_y)
-
-        ax.set_xlabel("Vehicle reduction factor ", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Number of vehicles [thousand]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax_utilization.set_ylabel("Vehicle utilization [%]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Fleet optimization factor ", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        ax.set_ylabel("Number of vehicles", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(3))
+        utilization_color = self.color_scheme["orange"]
+        ax_utilization.set_ylabel("Vehicle utilization in %", fontsize=AXIS_LABEL_FONT_SIZE, color=utilization_color)
         ax.set_xticks(group_positions)
         ax.set_xticklabels(x_labels, fontsize=TICK_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
-        ax_utilization.tick_params(axis="y", labelsize=TICK_LABEL_FONT_SIZE)
+        ax_utilization.tick_params(axis="y", labelsize=TICK_LABEL_FONT_SIZE, colors=utilization_color)
         ax.set_ylim(bottom=0, top=vehicle_axis_top)
         ax_utilization.set_ylim(bottom=0, top=100)
         ax.grid(True, axis="y", color="#D9D9D9", linewidth=0.8)
         ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
         ax_utilization.spines["top"].set_visible(False)
+        ax_utilization.spines["right"].set_color(utilization_color)
 
         ax.legend(handles=[*legend_handles, *utilization_handles], frameon=False,
                   ncol=2, fontsize=LEGEND_FONT_SIZE, loc="upper center", bbox_to_anchor=(0.5, -0.18))
         if len(d2d_counts) == 1:
-            middle_row = l4_df.iloc[len(l4_df) // 2]
-            middle_x = x_values.index(middle_row["opt_vehicles"]) + 1
+            middle_x = len(l4_df) // 2
+            middle_row = l4_df.iloc[middle_x]
             d2d_center = (middle_row["num_available_h2h_trucks_thousand"]
                           + middle_row["num_d2h_trucks_thousand"]
                           + middle_row["num_d2d_trucks_thousand"] / 2)
             ax_utilization.annotate(
                 f"D2D vehicles: {d2d_counts[0]:,.0f}\nConstant across L4 scenarios",
                 xy=(middle_x + bar_width * 0.36, d2d_center), xycoords=ax.transData,
-                xytext=(0.35, 0.86), textcoords="axes fraction",
+                xytext=(0.35, 0.91), textcoords="axes fraction",
                 ha="center", va="center", fontsize=8.5,
                 bbox=dict(boxstyle="square,pad=0.4", facecolor="white", edgecolor="#999999",
                           linewidth=0.6, alpha=0.85),
@@ -4643,6 +4602,25 @@ class ResultsPlotter:
             )
         fig.tight_layout()
         fig.subplots_adjust(bottom=0.32)
+
+        # Check the full text bounds against the curves and leave room for their markers.
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        curves = [
+            (line.get_transform().transform_path(line.get_path()),
+             renderer.points_to_pixels(line.get_markersize() / 2 + line.get_linewidth()))
+            for line in ax_utilization.lines
+        ]
+        for label, heights in bar_labels:
+            for height in heights:
+                label.set_y(height)
+                bounds = label.get_window_extent(renderer)
+                if bounds.y1 <= ax.bbox.y1 and not any(
+                    curve.intersects_bbox(bounds.padded(padding), filled=False) for curve, padding in curves
+                ):
+                    break
+            else:
+                label.set_y(heights[0])
 
         output_base = self.param_calibration_plots_dir / "vehicle_count_and_utilization_by_opt_vehicles"
         self._save_publication_figure(fig, output_base)
@@ -4725,7 +4703,7 @@ class ResultsPlotter:
             *charger_curves["opt_chargers"].dropna().tolist(),
         })
         ax.set_xlabel("Optimization factor", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Average total\ndelay [h]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Average total\ndelay in h", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.set_xticks(opt_values)
         ax.set_xticklabels([f"{value:g}" for value in opt_values], fontsize=TICK_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
@@ -4811,7 +4789,7 @@ class ResultsPlotter:
             *charger_curve["opt_chargers"].dropna().tolist(),
         })
         ax.set_xlabel("Optimization factor", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Mean unconnected\nstorage [GWh]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Mean unconnected\nstorage in GWh", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.set_xticks(opt_values)
         ax.set_xticklabels([f"{value:g}" for value in opt_values], fontsize=TICK_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
@@ -4885,8 +4863,8 @@ class ResultsPlotter:
         ).max()
 
         ax_delay.set_xlabel("Minimum SoC", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax_delay.set_ylabel("Average total delay [h]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax_storage.set_ylabel("Average available storage capacity [GWh]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_delay.set_ylabel("Average total delay in h", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_storage.set_ylabel("Average available storage capacity in GWh", fontsize=AXIS_LABEL_FONT_SIZE)
         ax_delay.set_xticks(x_positions)
         ax_delay.set_xticklabels([f"{value:g}" for value in plot_df["min_soc"]], fontsize=TICK_LABEL_FONT_SIZE)
         ax_delay.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
@@ -4960,8 +4938,8 @@ class ResultsPlotter:
         )
 
         ax_delay.set_xlabel("Minimum SoC", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax_delay.set_ylabel("Average total delay [h]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax_utilization.set_ylabel("Operational vehicle utilization [%]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_delay.set_ylabel("Average total delay in h", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax_utilization.set_ylabel("Operational vehicle utilization in %", fontsize=AXIS_LABEL_FONT_SIZE)
         ax_delay.set_xticks(x_positions)
         ax_delay.set_xticklabels([f"{value:g}" for value in plot_df["min_soc"]], fontsize=TICK_LABEL_FONT_SIZE)
         ax_delay.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
@@ -5091,8 +5069,9 @@ class ResultsPlotter:
                 raise ValueError(f"empty_distance_by_opt_vehicles has nonfinite {mode} reference distances.")
             ax.axhline(values.sum() / 1_000_000_000, color=color, linestyle=linestyle,
                        linewidth=linewidth, label=f"{mode}: unloaded orders", zorder=4)
-        ax.set_xlabel("Vehicle reduction factor", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Empty distance [billion km/a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Fleet optimization factor", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        ax.set_ylabel("Empty distance in km/a", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.yaxis.set_major_formatter(_axis_multiplier(9))
         x_values = scenario_df["opt_vehicles"].tolist()
         ax.set_xticks(x_values)
         ax.set_xticklabels([f"{value:g}" for value in x_values], fontsize=TICK_LABEL_FONT_SIZE)
@@ -5130,17 +5109,18 @@ class ResultsPlotter:
     def plot_transition_perspective(self):
         """Export break-even and surplus figures for automation transitions."""
         self.plot_automation_network_comparison_map()
+        self.plot_automation_grid_voltage_requirement_map()
         self._plot_break_even_by_automation_share(self.costs_df, self.evaluation_df, None)
         self._plot_automation_surplus_by_break_even_time(self.costs_df, self.evaluation_df, None)
         self._plot_break_even_by_battery_capacity(self.costs_df, None)
         return
 
-    def _load_automation_network_comparison_data(self, *, installed_capacity=False):
+    def _load_automation_network_comparison_data(self, *, peak_load=False):
         """Load prepared evaluation artifacts and align them with the map geometry."""
         modes = ["L0", "L4", "L5"]
-        scenarios = self.evaluation_df.loc[
-            self.evaluation_df.opt_scenario & self.evaluation_df.automation_mode.isin(modes),
-            ["scenario_id", "automation_mode"],
+        opt_runs = self.evaluation_df.loc[self.evaluation_df.opt_scenario]
+        scenarios = pd.concat([_transition_scenarios(opt_runs, mode) for mode in modes])[
+            ["scenario_id", "automation_mode"]
         ].drop_duplicates()
         if scenarios.scenario_id.duplicated().any():
             raise ValueError("Each scenario must have exactly one automation mode.")
@@ -5155,7 +5135,7 @@ class ResultsPlotter:
         hubs = gpd.GeoDataFrame(node_records, geometry=gpd.points_from_xy(
             [node["x"] for node in node_records], [node["y"] for node in node_records],
         ), crs="EPSG:4326").to_crs("EPSG:3035")
-        if installed_capacity:
+        if peak_load:
             planned = pd.Series({str(data["hub_id"]): float(data["grid_connection_power"])
                                  for _, data in graph.nodes(data=True)}) / 1000
             if not np.isfinite(planned).all() or planned.lt(0).any():
@@ -5170,20 +5150,11 @@ class ResultsPlotter:
         if regions.nuts_code.duplicated().any():
             raise ValueError("NUTS region IDs must be unique.")
         edges, outline = self._get_hub_edge_geometries_and_outline(networks[0])
+        hub_metric = "connection_peak_load_mw" if peak_load else "installed_chargers"
         tables = read_network_comparison_results(
             Path(FLEET_SIMULATION_OUTPUT_DATA_DIR, "results"), scenarios.scenario_id.astype(str).tolist(),
+            hub_metric=hub_metric,
         )
-        if installed_capacity:
-            powers = self.evaluation_df.loc[
-                self.evaluation_df.scenario_id.isin(scenarios.scenario_id),
-                ["scenario_id", "charging_power"],
-            ].drop_duplicates().set_index("scenario_id").charging_power
-            if not powers.index.is_unique:
-                raise ValueError("Each scenario must have exactly one charging power.")
-            powers = pd.to_numeric(powers, errors="raise")
-            if not np.isfinite(powers).all() or powers.le(0).any():
-                raise ValueError("Charging powers must be finite and positive.")
-            tables["hubs"]["installed_chargers"] *= tables["hubs"].scenario_id.map(powers) / 1000
         tables["edges"]["edge_key"] = [tuple(sorted((str(a), str(b))))
                                      for a, b in zip(tables["edges"].from_osm_id, tables["edges"].to_osm_id)]
         summaries = {}
@@ -5196,7 +5167,7 @@ class ResultsPlotter:
                 ], valid_ids)
                 for frame, key, value, valid_ids in [
                     (tables["regions"], "nuts_code", "orders_per_year", regions.nuts_code),
-                    (tables["hubs"], "hub_id", "installed_chargers", hubs.hub_id),
+                    (tables["hubs"], "hub_id", hub_metric, hubs.hub_id),
                     (tables["edges"], "edge_key", "daily_traversals", edges.edge_key),
                 ]
             )
@@ -5204,9 +5175,9 @@ class ResultsPlotter:
         return hubs, regions, edges, outline, summaries
 
     def plot_automation_grid_voltage_requirement_map(self) -> None:
-        """Illustrative voltage bands of mean installed charging capacity per hub."""
+        """Illustrative voltage bands based on mean observed peak load per connection."""
         hubs, _, edges, outline, summaries = self._load_automation_network_comparison_data(
-            installed_capacity=True,
+            peak_load=True,
         )
         hubs, summaries = _pool_related_grid_capacities(hubs, summaries)
         # Source: VDE FNN, "Ermittlung Netzanschlusspunkt fuer Anlagen nach
@@ -5228,7 +5199,6 @@ class ResultsPlotter:
         width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
         max_capacity = max(max(float(value[1].max()) for value in summaries.values()), 1.)
         max_radius = width * .036
-        zero_marker_area = 4.5 ** 2
         # Preserve the previous panel dimensions in mm, removing the unused
         # height of the equal-aspect map slots rather than scaling their content.
         figure_width_mm = DOUBLE_COLUMN_WIDTH_IN * 25.4
@@ -5237,7 +5207,9 @@ class ResultsPlotter:
         chart_height_mm = 180 * .75 / 1.06 / 5.8
         chart_bottom_mm = 15.
         map_bottom_mm = chart_bottom_mm + chart_height_mm + 3.
-        figure_height_mm = map_bottom_mm + map_height_mm + 10.
+        split_bottom_mm = map_bottom_mm + map_height_mm + 1.5
+        split_height_mm = 4.5
+        figure_height_mm = split_bottom_mm + split_height_mm + 14.  # room for two-line panel headers
         fig = plt.figure(figsize=(DOUBLE_COLUMN_WIDTH_IN, figure_height_mm / 25.4))
 
         def panel_position(index, bottom_mm, height_mm):
@@ -5247,17 +5219,34 @@ class ResultsPlotter:
 
         axes = [fig.add_axes(panel_position(index, map_bottom_mm, map_height_mm)) for index in range(3)]
         chart_axes = [fig.add_axes(panel_position(index, chart_bottom_mm, chart_height_mm)) for index in range(3)]
+        # 100 % public/private bar between header and map, centred under the header.
+        split_axes = []
+        for index in range(3):
+            left, bottom, panel_width, bar_height = panel_position(index, split_bottom_mm, split_height_mm)
+            split_axes.append(fig.add_axes([left + .15 * panel_width, bottom, .7 * panel_width, bar_height]))
+        split_colors = {"Public": "#6E6E6E", "Private": "#C8C8C8"}
         differences = {mode: hubs.hub_id.map(value[1]).to_numpy() - hubs.planned_capacity_mw.to_numpy()
                        for mode, value in summaries.items()}
         delta_limit = max(max(float(np.abs(values).max()) for values in differences.values()), 1.) * 1.08
         try:
-            for ax, chart, mode in zip(axes, chart_axes, ["L0", "L4", "L5"]):
+            for ax, chart, split_ax, mode in zip(axes, chart_axes, split_axes, ["L0", "L4", "L5"]):
                 capacity = hubs.hub_id.map(summaries[mode][1]).to_numpy()
                 outline.plot(ax=ax, color="#FAFAFA", edgecolor="#555555", linewidth=.5, zorder=0)
                 edges.plot(ax=ax, color="#B9BEC4", linewidth=.12, alpha=.45, zorder=1)
-                zero = capacity == 0
-                ax.scatter(hubs.geometry.x[zero], hubs.geometry.y[zero], s=zero_marker_area,
-                           facecolors="none", edgecolors="#777777", linewidths=.4, zorder=2)
+                scenario = _transition_scenarios(self.evaluation_df, mode).iloc[0]
+                public = scenario["publicly_charged_energy_kwh"]
+                shares = {"Public": public / (public + scenario["privately_charged_energy_kwh"])}
+                shares["Private"] = 1 - shares["Public"]
+                left = 0.
+                for name in ("Public", "Private"):
+                    split_ax.barh(0, shares[name], left=left, height=1., color=split_colors[name], linewidth=0)
+                    split_ax.text(left + shares[name] / 2, 0, f"{shares[name] * 100:.0f}%",
+                                  ha="center", va="center", fontsize=TICK_LABEL_FONT_SIZE,
+                                  color="white" if name == "Public" else "black")
+                    left += shares[name]
+                split_ax.set_xlim(0, 1)
+                split_ax.set_ylim(-.5, .5)
+                split_ax.set_axis_off()
                 # Draw large pies first so smaller hubs remain visible.
                 for index in np.argsort(-capacity):
                     required = capacity[index]
@@ -5280,7 +5269,9 @@ class ResultsPlotter:
                 ax.set_ylim(bounds[1] - height * .04, bounds[3] + height * .04)
                 ax.set_aspect("equal")
                 ax.set_axis_off()
-                ax.set_title(mode, fontsize=12, fontweight="normal", pad=8)
+                panel_left, _, panel_width, _ = panel_position(["L0", "L4", "L5"].index(mode), 0, 1)
+                fig.text(panel_left + panel_width / 2, (split_bottom_mm + split_height_mm + 1.5) / figure_height_mm,
+                         _transition_title(mode), ha="center", va="bottom", fontsize=12, multialignment="center")
                 order = np.argsort(-differences[mode], kind="stable")
                 delta = differences[mode][order]
                 categories = np.searchsorted(thresholds, capacity[order], side="right")
@@ -5300,22 +5291,17 @@ class ResultsPlotter:
                            transform=chart.transAxes, ha="left", va="bottom", fontsize=LEGEND_FONT_SIZE,
                            bbox={"facecolor": "white", "edgecolor": "none", "pad": .4})
                 if chart is chart_axes[0]:
-                    chart.set_ylabel("[MW]", rotation=0, ha="right", va="bottom", fontsize=TICK_LABEL_FONT_SIZE)
+                    chart.set_ylabel("in MW", rotation=0, ha="right", va="bottom", fontsize=TICK_LABEL_FONT_SIZE)
                     chart.yaxis.set_label_coords(-.025, 1.02)
                 else:
                     chart.tick_params(labelleft=False)
             capacities = np.concatenate([value[1].to_numpy() for value in summaries.values()])
             present_categories = np.unique(np.searchsorted(thresholds, capacities[capacities > 0], side="right"))
-            handles = []
-            for category in present_categories:
-                handles.append(Line2D([], [], linestyle="none", marker="o", markersize=9,
-                                      fillstyle="full", markerfacecolor=colors[category],
-                                      markeredgecolor="none",
-                                      markeredgewidth=0, label=labels[category]))
-            if (capacities == 0).any():
-                handles.append(Line2D([], [], linestyle="none", marker="o", markersize=np.sqrt(zero_marker_area),
-                                      markerfacecolor="none", markeredgecolor="#777777",
-                                      label="No installed capacity"))
+            # Low-voltage hubs stay on the map but are not listed in the legend.
+            handles = [Line2D([], [], linestyle="none", marker="o", markersize=9,
+                              fillstyle="full", markerfacecolor=colors[category],
+                              markeredgecolor="none", markeredgewidth=0, label=labels[category])
+                       for category in present_categories if category > 0]
             legend_bottom = 3. / figure_height_mm
             type_legend = fig.legend(
                 handles=handles, loc="lower left", bbox_to_anchor=(0, legend_bottom),
@@ -5340,15 +5326,25 @@ class ResultsPlotter:
                 labelspacing=.35, columnspacing=.65, handlelength=.75, handletextpad=.35,
                 borderaxespad=0, borderpad=0,
             )
+            split_legend = fig.legend(
+                handles=[Patch(facecolor=color, edgecolor="none", label=name) for name, color in split_colors.items()],
+                loc="lower left", bbox_to_anchor=(0, legend_bottom), ncol=2, frameon=False,
+                fontsize=LEGEND_FONT_SIZE, title="Charged energy", title_fontsize=LEGEND_FONT_SIZE,
+                columnspacing=.65, handlelength=.75, handletextpad=.35, borderaxespad=0, borderpad=0,
+            )
             fig.canvas.draw()
-            type_width = type_legend.get_window_extent().width / fig.bbox.width
-            size_width = size_legend.get_window_extent().width / fig.bbox.width
-            gap = 18 / (72 * fig.get_figwidth())
-            legend_left = (1 - type_width - gap - size_width) / 2
-            type_legend.set_bbox_to_anchor((legend_left, legend_bottom))
-            size_legend.set_bbox_to_anchor((legend_left + type_width + gap, legend_bottom))
+            # Centre the legends below the panels with a clear gap between the categories.
+            legends = [type_legend, size_legend, split_legend]
+            widths = [legend.get_window_extent().width / fig.bbox.width for legend in legends]
+            gap = 40 / (72 * fig.get_figwidth())
+            panels_centre = (panel_position(0, 0, 1)[0] + sum(panel_position(2, 0, 1)[::2])) / 2
+            lefts = [panels_centre - (sum(widths) + gap * (len(widths) - 1)) / 2]
+            for legend_width in widths[:-1]:
+                lefts.append(lefts[-1] + legend_width + gap)
+            for legend, legend_left in zip(legends, lefts):
+                legend.set_bbox_to_anchor((legend_left, legend_bottom))
             self._save_publication_figure(
-                fig, self.infrastructure_plots_dir / "automation_grid_voltage_requirement_map",
+                fig, self.transition_plots_dir / "automation_grid_voltage_requirement_map",
             )
         finally:
             plt.close(fig)
@@ -5399,11 +5395,13 @@ class ResultsPlotter:
                 ax.set_ylim(bounds[1] - height * .04, bounds[3] + height * .04)
                 ax.set_aspect("equal")
                 ax.set_axis_off()
-                ax.set_title(mode, fontsize=AXIS_LABEL_FONT_SIZE, pad=8)
+                ax.set_title(_transition_title(mode), fontsize=AXIS_LABEL_FONT_SIZE, pad=8)
             bar = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap),
                                cax=fig.add_axes([.045, .115, .28, .016]), orientation="horizontal",
                                format=FuncFormatter(lambda value, _: f"{value / 1e6:g}"))
-            bar.set_label("Arriving and departing orders\n[million orders/a]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=8, loc="center")
+            # Exceptionally state the x10^6 scale in the label instead of as an axis offset.
+            bar.set_label("Arriving and departing orders\nin $10^6$ orders/a", fontsize=AXIS_LABEL_FONT_SIZE,
+                          labelpad=8, loc="center")
             bar.ax.xaxis.set_label_position("top")
             bar.ax.xaxis.label.set_multialignment("center")
             bar.ax.tick_params(labelsize=TICK_LABEL_FONT_SIZE)
@@ -5412,7 +5410,7 @@ class ResultsPlotter:
                                    markeredgecolor="#4D4D4D", markeredgewidth=.25,
                                    markersize=np.sqrt(max_area * value / max_chargers), label=f"{value:g}")
                             for value in charger_refs]
-            node_legend = fig.legend(handles=node_handles, title="Installed chargers",
+            node_legend = fig.legend(handles=node_handles, title="Installed charging points",
                        title_fontsize=LEGEND_FONT_SIZE, fontsize=LEGEND_FONT_SIZE,
                        loc="lower center", bbox_to_anchor=(.50, .085), frameon=False, ncol=3,
                        columnspacing=.8, handletextpad=.35)
@@ -5421,7 +5419,7 @@ class ResultsPlotter:
             traffic_refs = traffic_candidates[traffic_candidates <= max_traffic][-3:]
             edge_legend = fig.legend(handles=[Line2D([], [], color="#4D4D4D", linewidth=max_width * value / max_traffic,
                                        label=f"{value / 1e6:g}") for value in traffic_refs],
-                       title="Mean usage\n[million traversals/a]", title_fontsize=LEGEND_FONT_SIZE,
+                       title="Mean usage\nin million traversals/a", title_fontsize=LEGEND_FONT_SIZE,
                        fontsize=LEGEND_FONT_SIZE, loc="lower center", bbox_to_anchor=(.82, .085),
                        frameon=False, ncol=3, columnspacing=.8, handlelength=1.4, handletextpad=.35)
             # Keep this map uniform without changing typography in other figures.
@@ -5468,16 +5466,8 @@ class ResultsPlotter:
             on="scenario_id",
             how="left",
         )
-        l0_df = scenario_df[scenario_df["automation_mode"] == "L0"]
-        if l0_df.empty:
-            return None, {}
-
-        baseline = l0_df.loc[l0_df["total_opex"].idxmin()]
-        transition_scenarios = {}
-        for automation_mode in ["L4", "L5"]:
-            mode_df = scenario_df[scenario_df["automation_mode"] == automation_mode]
-            if not mode_df.empty:
-                transition_scenarios[automation_mode] = self._select_transition_plateau_scenario(mode_df)
+        baseline = _transition_scenarios(scenario_df, "L0").iloc[0]
+        transition_scenarios = {mode: _transition_scenarios(scenario_df, mode).iloc[0] for mode in ["L4", "L5"]}
 
         selected_scenarios = {"L0": baseline["scenario_id"]}
         selected_scenarios.update({
@@ -5487,48 +5477,6 @@ class ResultsPlotter:
         print(f"Selected transition scenarios by automation mode: {selected_scenarios}")
         return baseline, transition_scenarios
 
-    @staticmethod
-    def _select_transition_plateau_scenario(
-            mode_df: pd.DataFrame,
-            cost_increase_threshold: float = 0.05,
-    ) -> pd.Series:
-        scenario_df = mode_df.copy()
-        required_cols = ["total_opex", "truck_battery_capacity_kwh", "charging_power"]
-        scenario_df[required_cols] = scenario_df[required_cols].apply(pd.to_numeric, errors="coerce")
-        scenario_df = scenario_df.dropna(subset=required_cols)
-        if scenario_df.empty:
-            return mode_df.loc[mode_df["total_opex"].idxmin()]
-
-        min_cost = scenario_df["total_opex"].min()
-        near_optimal_limit = min_cost * (1 + cost_increase_threshold)
-        scenario_df["forward_cost_increase"] = scenario_df.apply(
-            lambda row: (
-                scenario_df[
-                    (scenario_df["truck_battery_capacity_kwh"] >= row["truck_battery_capacity_kwh"])
-                    & (scenario_df["charging_power"] >= row["charging_power"])
-                ]["total_opex"].max()
-                - row["total_opex"]
-            ) / row["total_opex"],
-            axis=1,
-        )
-
-        stable_df = scenario_df[
-            (scenario_df["total_opex"] <= near_optimal_limit)
-            & (scenario_df["forward_cost_increase"] <= cost_increase_threshold)
-        ]
-        if not stable_df.empty:
-            return stable_df.sort_values(
-                ["truck_battery_capacity_kwh", "charging_power", "total_opex"]
-            ).iloc[0]
-
-        near_optimal_df = scenario_df[scenario_df["total_opex"] <= near_optimal_limit]
-        if not near_optimal_df.empty:
-            return near_optimal_df.sort_values(
-                ["forward_cost_increase", "truck_battery_capacity_kwh", "charging_power", "total_opex"]
-            ).iloc[0]
-
-        return scenario_df.loc[scenario_df["total_opex"].idxmin()]
-
     def _plot_break_even_by_automation_share(
             self,
             costs_df: pd.DataFrame,
@@ -5536,8 +5484,6 @@ class ResultsPlotter:
             min_soc_val: float,
     ) -> None:
         baseline, transition_scenarios = self._get_transition_scenarios(costs_df, evaluation_df)
-        if baseline is None:
-            return
         investment_costs_eur = get_cost_params(reference_year=int(baseline["reference_year"]))[
             "automation_investment"
         ][1]
@@ -5595,8 +5541,8 @@ class ResultsPlotter:
             plt.close(fig)
             return
 
-        ax.set_xlabel("Break-even time [a]", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
-        ax.set_ylabel("Share of automated\norders [%]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Break-even time in a", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
+        ax.set_ylabel("Share of automated\norders in %", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
         ax.set_xlim(left=0)
         if max_break_even_years > 0:
@@ -5630,14 +5576,7 @@ class ResultsPlotter:
         scenarios = costs_df.loc[costs_df["opt_scenario"]].sort_values(
             ["total_opex", "scenario_id"], kind="stable",
         )
-        baseline_rows = scenarios.loc[
-            scenarios["automation_mode"].eq("L0")
-            & scenarios["truck_battery_capacity_kwh"].eq(600)
-            & scenarios["charging_power"].eq(400)
-        ]
-        if baseline_rows.empty:
-            raise ValueError("Break-even plot requires the L0 baseline at 600 kWh and 400 kW.")
-        baseline = baseline_rows.iloc[0]
+        baseline = _transition_scenarios(scenarios, "L0").iloc[0]
         bands = []
         for mode, color in [("L4", self.color_scheme["blue_dark"]),
                             ("L5", self.color_scheme["blue_mid"])]:
@@ -5701,8 +5640,8 @@ class ResultsPlotter:
                 )
         capacities = sorted(set().union(*(band["capacity"] for _, _, band in bands)))
         ax.set_xticks(capacities)
-        ax.set_xlabel("Battery capacity [kWh]", fontsize=AXIS_LABEL_FONT_SIZE)
-        ax.set_ylabel("Break-even time [a]", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_xlabel("Battery capacity in kWh", fontsize=AXIS_LABEL_FONT_SIZE)
+        ax.set_ylabel("Break-even time in a", fontsize=AXIS_LABEL_FONT_SIZE)
         ax.tick_params(labelsize=TICK_LABEL_FONT_SIZE)
         ax.set_ylim(0, highest * 1.18)
         ax.margins(x=0.04)
@@ -5711,7 +5650,8 @@ class ResultsPlotter:
         ax.spines[["top", "right"]].set_visible(False)
         fig.text(0.12, 0.115,
                  "Infrastructure investment: 100 billion EUR\n"
-                 "Baseline: L0 with 600 kWh, 400 kW\n"
+                 f"Baseline: L0 with {baseline['truck_battery_capacity_kwh']:.0f} kWh, "
+                 f"{baseline['charging_power']:.0f} kW\n"
                  f"Annual OpEx: {baseline['total_opex'] / 1e9:.2f} billion EUR/a",
                  ha="left", va="center", fontsize=LEGEND_FONT_SIZE,
                  bbox=dict(facecolor="white", edgecolor="#D9D9D9", pad=4))
@@ -5727,74 +5667,54 @@ class ResultsPlotter:
             evaluation_df: pd.DataFrame,
             min_soc_val: float,
     ) -> None:
-        scenario_df = costs_df.loc[costs_df["opt_scenario"]].sort_values(
-            ["total_opex", "scenario_id"], kind="stable",
+        """Infrastructure budget recovered within five years for several automation rates, by automation cost per km."""
+        scenario_df = costs_df.loc[costs_df["opt_scenario"]].merge(
+            evaluation_df[["scenario_id", "total_distance_km", "automated_distance_share"]],
+            on="scenario_id", how="left", validate="one_to_one",
         )
-        baseline_rows = scenario_df.loc[
-            scenario_df["automation_mode"].eq("L0")
-            & scenario_df["truck_battery_capacity_kwh"].eq(600)
-            & scenario_df["charging_power"].eq(400)
-        ]
-        if baseline_rows.empty:
-            return
-        baseline = baseline_rows.iloc[0]
-        curves = []
-        for mode, color_key in [("L4", "blue_dark"), ("L5", "blue_mid")]:
-            rows = scenario_df.loc[scenario_df["automation_mode"].eq(mode)]
-            if rows.empty:
-                continue
-            best = rows.iloc[0]
-            worst = rows.loc[rows["total_opex"].eq(rows["total_opex"].max())].iloc[0]
-            curves.append((mode, self.color_scheme[color_key], best, worst))
-        if not curves:
-            return
+        baseline = _transition_scenarios(scenario_df, "L0").iloc[0]
+        # Current driver costs per km of the L0 baseline centre the automation cost axis.
+        driver_cost_per_km = baseline["driver_costs"] / baseline["total_distance_km"]
+        automation_cost_per_km = np.linspace(0, 2 * driver_cost_per_km, 101)
+        payback_years = 5
+        # Higher automation rates use darker tones of the automation level colour; the remaining fleet stays manual.
+        automation_rates = [(1., 1.), (.75, .8), (.5, .6), (.25, .4)]
 
-        years = np.linspace(0, 10, 101)
-        fig, axes = plt.subplots(1, len(curves), figsize=(DOUBLE_COLUMN_WIDTH_IN, 106 / MM_PER_INCH),
-                                 sharex=True, sharey=True, squeeze=False)
-        axes = axes[0]
-        max_budget = 0
-        min_budget = 0
-        for ax, (mode, color, best, worst) in zip(axes, curves):
-            best_budget = (baseline["total_opex"] - best["total_opex"]) * years / 1e9
-            worst_budget = (baseline["total_opex"] - worst["total_opex"]) * years / 1e9
-            ax.plot(years, best_budget, color=color, linewidth=1.5)
-            ax.plot(years, worst_budget, color=color, linewidth=1.5)
-            lower = np.maximum(worst_budget, 0)
-            upper = np.maximum(best_budget, 0)
-            lower_tint = tuple(.78 + .22 * channel for channel in to_rgb(color))
-            upper_tint = tuple(.91 + .09 * channel for channel in to_rgb(color))
-            ax.fill_between(years, 0, lower, color=lower_tint, linewidth=0, zorder=1)
-            ax.fill_between(years, lower, upper, color=upper_tint, linewidth=0, zorder=1)
-            max_budget = max(max_budget, float(best_budget.max()), float(worst_budget.max()))
-            min_budget = min(min_budget, float(best_budget.min()), float(worst_budget.min()))
-            ax.set_title(mode, fontsize=AXIS_LABEL_FONT_SIZE)
-            for scenario, budget, anchor_year, offset in [
-                (best, best_budget, 6.4, (-18, 21)),
-                (worst, worst_budget, 7.6, (-18, -24)),
-            ]:
-                ax.annotate(
-                    f"{scenario['truck_battery_capacity_kwh']:.0f} kWh, "
-                    f"{scenario['charging_power']:.0f} kW",
-                    xy=(anchor_year, np.interp(anchor_year, years, budget)),
-                    xytext=offset, textcoords="offset points",
-                    ha="center", va="center", fontsize=LEGEND_FONT_SIZE,
-                    color=self.color_scheme["black"],
-                    bbox=dict(facecolor="white", edgecolor="none", alpha=1, pad=2),
-                    arrowprops=dict(arrowstyle="-", color="black", linewidth=0.6, linestyle=":",
-                                    connectionstyle="arc3,rad=0",
-                                    shrinkA=3, shrinkB=0),
-                )
-
+        fig, axes = plt.subplots(1, 2, figsize=(DOUBLE_COLUMN_WIDTH_IN, 106 / MM_PER_INCH), sharex=True, sharey=True)
+        # Automation level colours as in the system analysis plots.
+        for ax, (mode, color_key) in zip(axes, [("L4", "orange"), ("L5", "green")]):
+            scenario = _transition_scenarios(scenario_df, mode).iloc[0]
+            automated_km = scenario["automated_distance_share"] * scenario["total_distance_km"]
+            annual_savings = baseline["total_opex"] - scenario["total_opex"] - automation_cost_per_km * automated_km
+            for rate, tone in automation_rates:
+                budget = rate * annual_savings * payback_years / 1e9
+                color = tuple(1 - (1 - channel) * tone for channel in to_rgb(self.color_scheme[color_key]))
+                ax.plot(automation_cost_per_km, budget, color=color, linewidth=1.5)
+                ax.annotate(f"{rate:.0%}", xy=(automation_cost_per_km[-1], budget[-1]), xytext=(4, 0),
+                            textcoords="offset points", ha="left", va="center", fontsize=LEGEND_FONT_SIZE)
+                if mode == "L5" and rate == automation_rates[-1][0]:
+                    ax.annotate("Automation\nrate", xy=(automation_cost_per_km[-1], budget[-1]), xytext=(4, 9),
+                                textcoords="offset points", ha="left", va="bottom", fontsize=LEGEND_FONT_SIZE)
+            ax.axhline(0, color="#555555", linewidth=.7)
+            ax.axvline(driver_cost_per_km, color="black", linewidth=1.2, linestyle=":")
+            if mode == "L4":
+                ax.annotate(f"Current driver costs\n{driver_cost_per_km:.2f} EUR/km",
+                            xy=(driver_cost_per_km, .8), xycoords=("data", "axes fraction"), xytext=(5, 0),
+                            textcoords="offset points", ha="left", va="center", fontsize=LEGEND_FONT_SIZE,
+                            bbox=dict(facecolor="white", edgecolor="none", pad=2))
+            ax.set_title(_transition_title(mode), fontsize=AXIS_LABEL_FONT_SIZE)
             ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
             ax.set_axisbelow(True)
             ax.grid(True, color="#D9D9D9", linewidth=0.8)
             ax.spines[["top", "right"]].set_visible(False)
-        fig.supxlabel("Pay-off period [a]", fontsize=AXIS_LABEL_FONT_SIZE, y=.025)
-        axes[0].set_ylabel("Infrastructure budget\n[billion EUR]", fontsize=AXIS_LABEL_FONT_SIZE)
-        axes[0].set_xlim(0, 10)
-        axes[0].set_ylim(bottom=min_budget * 1.1, top=max_budget * 1.12 if max_budget > 0 else 1)
+        fig.supxlabel("Automation costs in EUR/km", fontsize=AXIS_LABEL_FONT_SIZE, y=.025)
+        axes[0].set_ylabel("Investment budget in EUR", fontsize=AXIS_LABEL_FONT_SIZE)
+        # Math text renders the minus sign, which cmr10 lacks.
+        axes[0].yaxis.set_major_formatter(_axis_multiplier(9, lambda value, _: f"${value:g}$"))
+        axes[1].yaxis.get_offset_text().set_visible(False)
+        axes[0].set_xlim(0, automation_cost_per_km[-1])
         fig.tight_layout(pad=.65)
+        fig.subplots_adjust(right=.88, wspace=.3)
         output_base = self.transition_plots_dir / "infrastructure_budget_by_break_even_time"
         self._save_publication_figure(fig, output_base)
         plt.close(fig)
@@ -5822,6 +5742,23 @@ def _export_publication_figure(fig, output_base, export_format, dpi):
         fig.savefig(output_base.with_suffix(".pdf"))
 
 
+def _transition_scenarios(scenarios, mode):
+    """Rows of one automation level at its fixed transition battery capacity and charging power."""
+    settings = TRANSITION_SETTINGS[mode]
+    return scenarios.loc[
+        scenarios["automation_mode"].eq(mode)
+        & scenarios["truck_battery_capacity_kwh"].eq(settings["truck_battery_capacity"])
+        & scenarios["charging_power"].eq(settings["charging_power_kw"])
+    ]
+
+
+def _transition_title(mode):
+    """Automation level header with its fixed battery capacity and charging power."""
+    settings = TRANSITION_SETTINGS[mode]
+    return (f"{mode}\n$\\mathit{{{settings['truck_battery_capacity']}\\ kWh,\\ "
+            f"{settings['charging_power_kw']}\\ kW}}$")
+
+
 def _extend_marginal_curve(midpoints, values, limits=(200, 1000)):
     midpoints = np.asarray(midpoints, dtype=float)
     values = np.asarray(values, dtype=float)
@@ -5833,91 +5770,103 @@ def _extend_marginal_curve(midpoints, values, limits=(200, 1000)):
     return np.r_[limits[0], midpoints, limits[1]], np.r_[left, values, right]
 
 
-def _marginal_battery_figure(operating, battery_capacity, boundaries, groups, fleet_midpoints):
+def _marginal_battery_figure(operating, battery_capacity, boundaries, groups, fleet_midpoints, **layout):
     """Render both battery comparisons using the publication layout and supplied curve coordinates."""
+    fig, ax = plt.subplots(figsize=DOUBLE_COLUMN_TALL_FIGURE_SIZE)
+    handles, labels = _draw_marginal_battery(ax, operating, battery_capacity, boundaries, groups, fleet_midpoints,
+                                             **layout)
+    ax.legend(handles=handles, labels=labels, frameon=False,
+              fontsize=LEGEND_FONT_SIZE, ncol=2, loc="upper center", bbox_to_anchor=(.5, -.14))
+    fig.subplots_adjust(left=.15, right=.95, bottom=.30, top=.94)
+    return fig
+
+
+# (mode, arrow capacity, text capacity, text alignment, text above the band)
+MARGINAL_BATTERY_PRICE_CALLOUTS = [("L0", 300, 215, "left", True), ("L4", 560, 560, "center", False)]
+
+
+def _draw_marginal_battery(ax, operating, battery_capacity, boundaries, groups, fleet_midpoints, *,
+                           price_callouts=MARGINAL_BATTERY_PRICE_CALLOUTS, delay_callout=True,
+                           label_fractions=(.48, .66, .9)):
+    """Draw savings and battery cost curves on one axis and return the legend entries."""
     battery_cost_eur_per_kwh = BATTERY_COST_EUR_PER_KWH
     sensitivity_cost_eur_per_kwh = BATTERY_COST_SENSITIVITY_EUR_PER_KWH
     capacity_limits = (200, 1000)
-    fig, ax = plt.subplots(figsize=DOUBLE_COLUMN_TALL_FIGURE_SIZE)
-    operating_lines, battery_lines = [], []
+    operating_lines = []
     for mode, color in [("L0", "blue_light"), ("L4", "blue_mid"), ("L5", "blue_dark")]:
         operating_lines.extend(ax.plot(*operating[mode], color=COLORS[color], linewidth=1.6,
                                        label=f"{mode} marginal OpEx savings", zorder=3))
-    for price, style in [(battery_cost_eur_per_kwh, "-"), (sensitivity_cost_eur_per_kwh, ":")]:
-        for name, shade in groups.items():
-            battery_lines.extend(ax.plot(battery_capacity, boundaries[name, price], color=shade,
-                                         linewidth=1.4, linestyle=style, zorder=1.5,
-                                         label=f"{name}: {price:g} EUR/kWh"))
-    shaded_handles = []
+    no_system_delay_line, = ax.plot(*operating["L0 without system delay"], color=COLORS["blue_light"],
+                                    linewidth=1.6, linestyle="--", zorder=3)
+    # Each battery cost range spans the current (solid) to the lower future (dotted) pack price.
+    band_handles = []
     for name, shade in groups.items():
-        is_l4 = name == "L4"
-        fill_color = (*to_rgb(shade), .08 if is_l4 else .14)
-        hatch_color = (*to_rgb(shade), .25)
-        hatch = "/" if is_l4 else "|"
-        ax.fill_between(battery_capacity, 0,
-                        boundaries[name, battery_cost_eur_per_kwh],
-                        facecolor=fill_color, edgecolor=hatch_color,
-                        hatch=hatch, linewidth=0, zorder=.8)
-        shaded_handles.append(Patch(facecolor=fill_color, edgecolor=hatch_color,
-                                    hatch=hatch, linewidth=0))
+        high = boundaries[name, battery_cost_eur_per_kwh]
+        low = boundaries[name, sensitivity_cost_eur_per_kwh]
+        ax.plot(battery_capacity, high, color=shade, linewidth=1.4, zorder=1.5)
+        ax.plot(battery_capacity, low, color=shade, linewidth=1.4, linestyle=":", zorder=1.5)
+        fill_color = (*to_rgb(shade), .14)
+        ax.fill_between(battery_capacity, low, high, facecolor=fill_color, linewidth=0, zorder=.8)
+        band_handles.append(Patch(facecolor=fill_color, edgecolor=shade, linewidth=.8))
     ax.axhline(0, color="#B0B0B0", linewidth=.7)
-    ax.set_xlabel("Initial battery capacity [kWh]", fontsize=AXIS_LABEL_FONT_SIZE)
-    ax.set_ylabel("Marginal OpEx savings\n[million EUR/($\\mathrm{a}\\cdot\\mathrm{kWh}$)]", fontsize=AXIS_LABEL_FONT_SIZE)
-    battery_ax = ax.secondary_yaxis("right")
-    battery_ax.set_ylabel("Marginal battery costs\n[million EUR/($\\mathrm{a}\\cdot\\mathrm{kWh}$)]",
-                          fontsize=AXIS_LABEL_FONT_SIZE)
-    battery_ax.tick_params(labelsize=TICK_LABEL_FONT_SIZE)
+    ax.set_xlabel("Initial battery capacity in kWh", fontsize=AXIS_LABEL_FONT_SIZE)
+    ax.set_ylabel("Marginal OpEx savings and battery\ncosts in EUR/($\\mathrm{a}\\cdot\\mathrm{kWh}$)",
+                  fontsize=AXIS_LABEL_FONT_SIZE)
+    ax.yaxis.set_major_formatter(_axis_multiplier(6))
     ax.tick_params(axis="both", labelsize=TICK_LABEL_FONT_SIZE)
     ax.set_xticks(np.arange(200, 1001, 200))
     ax.set_xlim(*capacity_limits)
     ax.set_axisbelow(True)
     ax.grid(axis="y", color="#D9D9D9", linewidth=.7)
     ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(handles=shaded_handles + [Patch(visible=False)] + operating_lines,
-              labels=[f"{name} marginal battery costs" for name in groups]
-                     + [""] + [line.get_label() for line in operating_lines], frameon=False,
-              fontsize=LEGEND_FONT_SIZE, ncol=2, loc="upper center", bbox_to_anchor=(.5, -.14))
-    highest_cost = max(float(line.get_ydata().max()) for line in battery_lines)
-    lowest_sensitivity_cost = min(boundaries[name, sensitivity_cost_eur_per_kwh].min()
-                                  for name in groups)
+    legend = (band_handles + [Patch(visible=False)] + operating_lines,
+              [f"{name} marginal battery costs" for name in groups]
+              + [""] + [line.get_label() for line in operating_lines])
     y_min, y_max = 0, 20
     y_ticks = np.arange(y_min, y_max + 1, 5)
     ax.set_yticks(y_ticks)
-    battery_ax.set_yticks(y_ticks)
     ax.set_ylim(y_min, y_max)
-    # Fan each pair toward separate capacities, keeping the lower-price
-    # callout below its curves and the base-price callout above them.
-    # Targets avoid the OpEx/battery-cost intersections at the right edge.
-    for price, text_fraction, target_fractions, text_y, style in [
-        (battery_cost_eur_per_kwh, .75, (.94, .58), highest_cost + 4, "-"),
-        (sensitivity_cost_eur_per_kwh, .82, (.50, .99), max(.65, lowest_sensitivity_cost - .65), ":"),
-    ]:
-        span = fleet_midpoints[-1] - fleet_midpoints[0]
-        text_x = fleet_midpoints[0] + text_fraction * span
-        text_y = min(text_y, y_max - 1)
-        price_label = ax.text(text_x, text_y, f"{price:g} EUR/kWh", ha="center", va="center",
-                             fontsize=10, zorder=5,
-                             bbox=dict(facecolor="white", edgecolor="none", pad=2))
-        for name, target_fraction in zip(groups, target_fractions):
-            target_x = fleet_midpoints[0] + target_fraction * span
-            target_y = np.interp(target_x, battery_capacity, boundaries[name, price])
-            ax.annotate("", xy=(target_x, target_y), xytext=(text_x, text_y), zorder=4,
-                        arrowprops=dict(arrowstyle="-|>", color="black", linewidth=.6,
-                                        mutation_scale=7, linestyle=style, connectionstyle="arc3,rad=0",
-                                        patchA=price_label.get_bbox_patch(), shrinkA=3, shrinkB=0))
+    # Explain each range once: an arrow from the current to the future price, labelled beside the band.
+    for name, x, text_x, ha, above in price_callouts:
+        high = np.interp(x, battery_capacity, boundaries[name, battery_cost_eur_per_kwh])
+        low = np.interp(x, battery_capacity, boundaries[name, sensitivity_cost_eur_per_kwh])
+        ax.annotate("", xy=(x, low), xytext=(x, high), zorder=4,
+                    arrowprops=dict(arrowstyle="-|>", color=groups[name], linewidth=.8,
+                                    mutation_scale=8, shrinkA=0, shrinkB=0))
+        ax.text(text_x, high + .4 if above else low - .4, f"{name} battery cost\nchange until 2030",
+                ha=ha, va="bottom" if above else "top", multialignment="center", fontsize=9, zorder=5,
+                bbox=dict(facecolor="white", edgecolor="none", pad=1))
+    if delay_callout:
+        # Anchor where the dashed curve reaches 12, leaving free space to its left in every variant.
+        dashed_capacity, dashed_savings = no_system_delay_line.get_data()
+        dashed_x = np.interp(12, dashed_savings[::-1], dashed_capacity[::-1])
+        ax.annotate("L0 without\nsystem delay",
+                    xy=(dashed_x, np.interp(dashed_x, *no_system_delay_line.get_data())),
+                    xytext=(-25, 0), textcoords="offset points", ha="right", va="center", multialignment="center",
+                    fontsize=LEGEND_FONT_SIZE, color="black", zorder=5,
+                    bbox=dict(facecolor="white", edgecolor="none", pad=2),
+                    arrowprops=dict(arrowstyle="-", color="black", linewidth=0.65,
+                                    connectionstyle="arc3,rad=0", shrinkA=3, shrinkB=0))
     for mode, line, fraction in zip(
-        ["L0", "L4", "L5"], operating_lines, [.12, .66, .06],
+        ["L0", "L4", "L5"], operating_lines, label_fractions,
     ):
         label_x = fleet_midpoints[0] + fraction * (fleet_midpoints[-1] - fleet_midpoints[0])
         label_y = np.interp(label_x, line.get_xdata(), line.get_ydata())
+        text_y = label_y + .65
+        if mode == "L5" and label_y > 3:
+            # Keep the L5 label below its curve when the line runs through the battery cost bands.
+            text_y = label_y - 1.6
+        if mode == "L0":
+            # Centre the label between the L0 curves with and without system delay.
+            text_y = (label_y + np.interp(label_x, *no_system_delay_line.get_data())) / 2
         ax.annotate(mode, xy=(label_x, label_y),
-                    xytext=(.03, .03) if mode == "L4" else (label_x + (20 if mode == "L0" else 0), label_y + .65),
+                    xytext=(.03, .03) if mode == "L4" else (label_x, text_y),
                     textcoords="axes fraction" if mode == "L4" else "data",
-                    ha="left" if mode == "L4" else "center", va="bottom", color=line.get_color(), fontsize=10,
+                    ha="left" if mode == "L4" else "center", va="center" if mode == "L0" else "bottom",
+                    color=line.get_color(), fontsize=10,
                     fontweight="bold", fontfamily="DejaVu Serif", usetex=False, zorder=5,
                     bbox=dict(facecolor="white", edgecolor="none", pad=1))
-    fig.subplots_adjust(left=.15, right=.85, bottom=.26, top=.96)
-    return fig
+    return legend
 
 
 def _interval_cost_savings(points, value_columns, parameter_column="truck_battery_capacity_kwh"):
@@ -6029,7 +5978,7 @@ class ScenarioPlotter:
             scalar_mappable = plt.cm.ScalarMappable(norm=norm, cmap="Blues")
             scalar_mappable.set_array([])
             colorbar = fig.colorbar(scalar_mappable, ax=ax, fraction=0.028, pad=0.02)
-            colorbar.set_label("Edge usage [traversals]", fontsize=AXIS_LABEL_FONT_SIZE)
+            colorbar.set_label("Edge usage in traversals", fontsize=AXIS_LABEL_FONT_SIZE)
             colorbar.ax.tick_params(labelsize=TICK_LABEL_FONT_SIZE)
 
         margin_x = map_width * 0.04
@@ -6440,7 +6389,7 @@ class ScenarioPlotter:
                 fontsize=9,
                 color=self.color_scheme["black"],
             )
-        demand_ax.set_ylabel("Power\n[MW]", fontsize=AXIS_LABEL_FONT_SIZE)
+        demand_ax.set_ylabel("Power\nin MW", fontsize=AXIS_LABEL_FONT_SIZE)
         handles, labels = demand_ax.get_legend_handles_labels()
         legend = dict(zip(labels, handles))
         demand_ax.legend(
@@ -6459,7 +6408,7 @@ class ScenarioPlotter:
             color=self.color_scheme["orange"],
             linewidth=1.6,
         )
-        storage_ax.set_ylabel("Storage\n[MWh]", fontsize=AXIS_LABEL_FONT_SIZE)
+        storage_ax.set_ylabel("Storage\nin MWh", fontsize=AXIS_LABEL_FONT_SIZE)
         storage_ax.set_xlabel("Simulation date", fontsize=AXIS_LABEL_FONT_SIZE, labelpad=6)
 
         for plot_ax in axes:

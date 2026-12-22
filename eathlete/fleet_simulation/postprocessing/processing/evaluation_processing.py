@@ -3,12 +3,13 @@
 from eathlete.utils.access import get_scenario_data, query_df_from_db, get_osmnx_graph
 from eathlete.utils.formatting import round_dynamically, absorb_nan
 from eathlete.utils.schemas import ScenarioData, ScenarioEvaluationContext
-from eathlete.utils.parameterization import (
-    get_cost_params,
-    get_annual_mileage,
+from eathlete.utils.parameterization import get_cost_params
+from eathlete.fleet_simulation.params import (
+    AVERAGE_MILEAGE,
+    EFFECTIVE_CHARGING_POWER_PER_GRID_CONNECTION_POINT_KW,
+    LONG_HAUL_ROUTE_LENGTH_THRESHOLD_KM,
+    REGIONAL_MILEAGE,
 )
-from eathlete.fleet_simulation.params import LONG_HAUL_ROUTE_LENGTH_THRESHOLD_KM, \
-    EFFECTIVE_CHARGING_POWER_PER_GRID_CONNECTION_POINT_KW
 from eathlete.filepaths_config import FLEET_SIMULATION_OUTPUT_DATA_DIR, FLEET_SIMULATION_INPUT_DATA_DIR
 from .stats_processing import process_empty_legs
 
@@ -91,7 +92,7 @@ GRID_EVALUATION_COLUMNS = [
 PARKING_KEYS = ["parameter", "parameter_value"]
 PARKING_STATS = ["mean", "median", "min", "max", "p99"]
 AUTOMATION_MODES = {"hub": "L4", "manual": "L0", "autonomous": "L5"}
-SUMMARY_VERSION = b"2"
+SUMMARY_VERSION = b"3"
 
 
 # Scenario inputs and order preparation
@@ -565,6 +566,19 @@ def _calc_public_charging_stops_energy(stops: list[dict]) -> float:
     )
 
 
+def _count_charged_non_hub_orders(orders: pd.DataFrame, order_tracking: pd.DataFrame) -> int:
+    completed = orders.loc[orders["completed"].astype(bool)]
+    charging_events = order_tracking.loc[order_tracking["event"].eq("charging_start"), "order_id"]
+    charged_in_simulation = completed["order_id"].isin(charging_events)
+    charged_off_highway = completed["stops"].map(
+        lambda stops: any(
+            stop["break_type"] in {"before_highway", "after_highway"} and stop["energy_charged"] > 0
+            for stop in stops
+        )
+    )
+    return int((charged_in_simulation | charged_off_highway).sum())
+
+
 def _calc_l4_regional_private_charging(hub_order_data, empty_legs):
     origin_leg_consumption = hub_order_data['origin_leg_energy_consumption_loaded'].sum()
     destination_leg_consumption = hub_order_data['destination_leg_energy_consumption_loaded'].where(hub_order_data['completed']).sum()
@@ -860,6 +874,47 @@ def _calc_d2d_route_hours(non_hub_order_data, postprocessing_order_data):
     return d2d_operating_hours
 
 
+REGIONAL_MANUAL_LEG_EVENTS = (
+    ("regional_leg_departure", "trailer_dropped_off_mv"),
+    ("trailer_picked_up_mv", "regional_leg_arrival"),
+)
+
+
+def _occupied_hours(departures, arrivals, start, end):
+    elapsed = (arrivals.fillna(end).clip(upper=end) - departures.clip(lower=start)).dt.total_seconds()
+    return elapsed.clip(lower=0).sum() / 3600
+
+
+def manual_order_processing_hours(non_hub_orders, postprocessing_orders, order_tracking, start, end):
+    """Total truck-hours occupied by direct trips and loaded manual regional legs."""
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    simulated = non_hub_orders.loc[_starts_with(non_hub_orders.order_id, "manual"), ["order_id", "timestamp"]]
+    if not simulated.empty:
+        tracking = order_tracking.loc[_starts_with(order_tracking.order_id, "manual")]
+        last_event = tracking.drop_duplicates("order_id", keep="last").set_index("order_id")
+        simulated = simulated.loc[simulated.order_id.isin(last_event.index)]
+        arrival = last_event.timestamp.where(last_event.event.eq("non_hub_order_arrival"))
+        departures = pd.to_datetime(simulated.timestamp) + pd.Timedelta(minutes=1)
+        arrivals = pd.to_datetime(simulated.order_id.map(arrival))
+        simulated_hours = _occupied_hours(departures, arrivals, start, end)
+    else:
+        simulated_hours = 0.
+
+    modeled = postprocessing_orders.loc[_starts_with(postprocessing_orders.order_id, "manual")]
+    departures = pd.to_datetime(modeled.timestamp)
+    arrivals = departures + pd.to_timedelta(modeled.travel_time, unit="s")
+    modeled_hours = _occupied_hours(departures, arrivals, start, end)
+
+    regional_hours = 0.
+    for departure_event, arrival_event in REGIONAL_MANUAL_LEG_EVENTS:
+        departures = order_tracking.loc[order_tracking.event.eq(departure_event), ["order_id", "timestamp"]]
+        arrivals = order_tracking.loc[order_tracking.event.eq(arrival_event), ["order_id", "timestamp"]]
+        arrival_by_order = arrivals.drop_duplicates("order_id", keep="last").set_index("order_id").timestamp
+        regional_hours += _occupied_hours(pd.to_datetime(departures.timestamp),
+                                          pd.to_datetime(departures.order_id.map(arrival_by_order)), start, end)
+    return simulated_hours + modeled_hours + regional_hours
+
+
 def _calc_charge_point_utilization(hub_stats: pd.DataFrame):
     total_available_chargers = hub_stats['available_chargers'].sum()
     charge_point_utilization = hub_stats['avg_chargers_in_use'].sum() / total_available_chargers
@@ -930,23 +985,38 @@ def _calc_scaling_factor(scenario_data: ScenarioData):
     return scaling_factor
 
 
+DIRECT_OPERATION_EVENTS = ("highway_entering", "hub_departure")
+
+
+def _direct_vehicle_intervals(vehicle_tracking, vehicle_prefixes):
+    intervals = vehicle_tracking.loc[
+        _starts_with(vehicle_tracking["vehicle_id"], vehicle_prefixes), ["vehicle_id", "timestamp", "event"]
+    ].copy()
+    intervals["timestamp"] = pd.to_datetime(intervals["timestamp"], errors="coerce")
+    intervals = intervals.dropna(subset=["timestamp"]).sort_values(["vehicle_id", "timestamp"])
+    return intervals.assign(end_time=intervals.groupby("vehicle_id")["timestamp"].shift(-1))
+
+
+def peak_l0_vehicles_in_operation(vehicle_tracking, start, end):
+    """Count the largest overlap of simulated L0 driving intervals."""
+    intervals = _direct_vehicle_intervals(vehicle_tracking, "manual_order_")
+    driving = intervals.loc[intervals.event.isin(DIRECT_OPERATION_EVENTS)]
+    starts = driving.timestamp.clip(lower=pd.Timestamp(start))
+    stops = driving.end_time.fillna(pd.Timestamp(end)).clip(upper=pd.Timestamp(end))
+    valid = starts.lt(stops)
+    changes = pd.concat([starts[valid].value_counts(), -stops[valid].value_counts()])
+    if changes.empty:
+        return 0
+    return int(changes.groupby(level=0).sum().cumsum().max())
+
+
 def _calc_d2d_vehicle_usage_times(vehicle_tracking: pd.DataFrame, non_hub_order_data):
     travel_time_first_leg_h = non_hub_order_data['travel_time_first_leg'].sum() / 3600
-
-    vehicle_tracking = vehicle_tracking.loc[
-        _starts_with(vehicle_tracking["vehicle_id"], ("manual_order_", "l5_order_"))
-    ].copy()
-    vehicle_tracking["timestamp"] = pd.to_datetime(vehicle_tracking["timestamp"], errors="coerce")
-    vehicle_tracking = vehicle_tracking.dropna(subset=["timestamp"]).sort_values(["vehicle_id", "timestamp"])
-
-    vehicle_tracking["duration"] = (
-        vehicle_tracking.groupby("vehicle_id")["timestamp"].shift(-1) - vehicle_tracking["timestamp"]
-    )
-    vehicle_tracking["duration_s"] = vehicle_tracking["duration"].dt.total_seconds()
+    vehicle_tracking = _direct_vehicle_intervals(vehicle_tracking, ("manual_order_", "l5_order_"))
+    vehicle_tracking["duration_s"] = (vehicle_tracking.end_time - vehicle_tracking.timestamp).dt.total_seconds()
 
     event_to_metric = {
-        "highway_entering": "operation_time",
-        "hub_departure": "operation_time",
+        **dict.fromkeys(DIRECT_OPERATION_EVENTS, "operation_time"),
         "start_charging": "charging_time",
         "hub_arrival": "transition_time",
         "end_charging": "transition_time",
@@ -967,11 +1037,16 @@ def _calc_d2d_vehicle_usage_times(vehicle_tracking: pd.DataFrame, non_hub_order_
     return charging_time, operation_time + travel_time_first_leg_h, transition_time
 
 
-def _vehicle_count_from_distance(distance_km: float, scaling_factor: float) -> int:
+def _average_annual_h2h_mileage(vehicle_stats: pd.DataFrame, scaling_factor: float) -> float:
+    distances = vehicle_stats.loc[_starts_with(vehicle_stats["vehicle_id"], "h2h"), "driven_distance_total_km"]
+    return absorb_nan(distances.mean() * scaling_factor)
+
+
+def _vehicle_count_from_distance(distance_km: float, scaling_factor: float, annual_mileage_km: float) -> int:
     annual_distance_km = distance_km * scaling_factor
     if annual_distance_km <= 0:
         return 0
-    return math.ceil(annual_distance_km / get_annual_mileage())
+    return math.ceil(annual_distance_km / annual_mileage_km)
 
 
 @lru_cache(maxsize=None)
@@ -1215,12 +1290,15 @@ def _build_long_haul_record(context: ScenarioEvaluationContext) -> dict:
     post_long_with_charging_interaction = post_long[
         post_long["energy_consumption_kwh"] > scenario_data.truck_battery_capacity
     ]
+    charged_d2d_orders = _count_charged_non_hub_orders(non_hub_long, order_tracking)
     orders_with_charging_interaction = (
         completed_h2h_orders
-        + completed_d2d_orders
+        + charged_d2d_orders
         + len(post_long_with_charging_interaction)
     )
-    orders_without_charging_interaction = len(post_long) - len(post_long_with_charging_interaction)
+    orders_without_charging_interaction = (
+        completed_d2d_orders - charged_d2d_orders + len(post_long) - len(post_long_with_charging_interaction)
+    )
     non_hub_orders = len(non_hub_long) + len(post_long)
     incomplete_h2h_orders = len(hub_long.loc[~hub_long["completed"].astype(bool)])
     incomplete_d2d_orders = len(non_hub_long.loc[~non_hub_long["completed"].astype(bool)])
@@ -1246,9 +1324,10 @@ def _build_long_haul_record(context: ScenarioEvaluationContext) -> dict:
         if completed_delay_orders else 0
     )
 
-    num_h2h_trucks = _vehicle_count_from_distance(hub_linehaul_distance_km, scaling_factor)
-    num_d2h_trucks = _vehicle_count_from_distance(hub_regional_distance_km, scaling_factor)
-    num_d2d_trucks = _vehicle_count_from_distance(d2d_distance_km, scaling_factor)
+    h2h_mileage = _average_annual_h2h_mileage(context.vehicle_stats, scaling_factor)
+    num_h2h_trucks = _vehicle_count_from_distance(hub_linehaul_distance_km, scaling_factor, h2h_mileage)
+    num_d2h_trucks = _vehicle_count_from_distance(hub_regional_distance_km, scaling_factor, REGIONAL_MILEAGE)
+    num_d2d_trucks = _vehicle_count_from_distance(d2d_distance_km, scaling_factor, REGIONAL_MILEAGE)
     total_num_trucks = num_h2h_trucks + num_d2h_trucks + num_d2d_trucks
     # Cost basis: allocate the available H2H inventory by the long-haul share of completed linehaul.
     available_h2h = int(_starts_with(context.vehicles["vehicle_id"], "h2h").sum())
@@ -1319,12 +1398,16 @@ def _build_evaluation_record(context: ScenarioEvaluationContext) -> dict:
     scn_dict["total_num_chargers"] = hub_stats['available_chargers'].sum()
     max_active_h2h_trucks = active_vehicles['active_vehicles'].max()
     num_h2h_trucks = int(absorb_nan(max_active_h2h_trucks))
-    num_d2h_vehicles = math.ceil(((distance_dict['d2h_distance'] * scaling_factor) / get_annual_mileage()))
-    num_d2d_vehicles = math.ceil(((distance_dict['d2d_distance'] * scaling_factor) / get_annual_mileage()))
+    num_d2h_vehicles = _vehicle_count_from_distance(distance_dict["d2h_distance"], scaling_factor, REGIONAL_MILEAGE)
+    num_d2d_vehicles = _vehicle_count_from_distance(distance_dict["d2d_distance"], scaling_factor, REGIONAL_MILEAGE)
     scn_dict["total_num_trucks"] = num_h2h_trucks + num_d2h_vehicles + num_d2d_vehicles
     scn_dict["num_h2h_trucks"] = num_h2h_trucks
     scn_dict["num_d2h_trucks"] = num_d2h_vehicles
     scn_dict["num_d2d_trucks"] = num_d2d_vehicles
+    scn_dict["max_operating_l0_trucks"] = (
+        peak_l0_vehicles_in_operation(vehicle_tracking, scenario_data.start_date, scenario_data.end_date)
+        if scn_dict["automation_mode"] == "L0" else 0
+    )
 
     h2h_hours = {
         "idle": time_totals["idle_h"],
@@ -1404,6 +1487,14 @@ def _build_evaluation_record(context: ScenarioEvaluationContext) -> dict:
         empty_legs,
     )
     scn_dict['driver_hours'] = driver_hours * scaling_factor
+    if scn_dict["automation_mode"] in ("L0", "L4"):
+        _, direct_orders, modeled_orders = context.plot_input_orders
+        order_processing_hours = manual_order_processing_hours(
+            direct_orders, modeled_orders, context.order_tracking, scenario_data.start_date, scenario_data.end_date,
+        )
+        scn_dict["manual_order_processing_hours"] = (
+            order_processing_hours + empty_legs.total_empty_travel_time.sum() / 3600
+        ) * scaling_factor
     scn_dict['automation_hours'] = automation_hours * scaling_factor
     scn_dict.update(_fleet_operational_metrics(
         vehicles, num_d2h_vehicles, num_d2d_vehicles, driver_hours, automation_hours,
@@ -1437,9 +1528,7 @@ def _build_evaluation_record(context: ScenarioEvaluationContext) -> dict:
     scn_dict["automated_distance_share"] = distance_dict['automated_distance'] / distance_dict['total_distance']
     scn_dict["avg_idle_h2h_trucks"] = hub_stats['avg_idle_trucks'].mean()
     scn_dict['avg_parking_trailers'] = hub_stats['avg_parked_trailers'].mean()
-    scn_dict["avg_distance_h2h_truck_km"] = absorb_nan((vehicle_stats.loc[vehicle_stats['vehicle_id']
-                                            .str.startswith('h2h', na=False), 'driven_distance_total_km'].mean())
-                                            * scaling_factor)
+    scn_dict["avg_distance_h2h_truck_km"] = _average_annual_h2h_mileage(vehicle_stats, scaling_factor)
     scn_dict['h2h_distance_km'] = distance_dict['h2h_distance'] * scaling_factor
     scn_dict['h2h_distance_share'] = distance_dict['h2h_distance'] / distance_dict['total_distance']
     scn_dict['d2h_distance_km'] = distance_dict['d2h_distance'] * scaling_factor
@@ -2080,6 +2169,25 @@ def constant_network_load_mw(curve):
     return float(np.dot(values, durations) / durations.sum())
 
 
+def grid_connection_ids(related_hubs):
+    """Map each hub to the first hub ID in its connected group."""
+    links = nx.Graph()
+    links.add_nodes_from(related_hubs)
+    links.add_edges_from(
+        (hub_id, str(related)) for hub_id, related in related_hubs.items() if str(related) in related_hubs
+    )
+    groups = (sorted(group) for group in nx.connected_components(links))
+    return {hub_id: group[0] for group in groups for hub_id in group}
+
+
+def _grid_connection_peak_loads(power, related_hubs):
+    """Return each connection's peak simultaneous charging load in MW."""
+    connection_ids = grid_connection_ids(related_hubs)
+    load = power.assign(hub_id=power.hub_id.astype(str).map(connection_ids))
+    simultaneous_kw = load.groupby(["hub_id", "timestamp"]).power_kw.sum()
+    return (simultaneous_kw.groupby(level="hub_id").max() / 1000).rename("connection_peak_load_mw").reset_index()
+
+
 def peak_load_scenario_pairs(power, scenarios, stats):
     """Choose fixed low/high peak scenarios for each automation level, never a rolling envelope."""
     scenarios = scenarios[scenarios.opt_scenario & scenarios.automation_mode.isin(["L0", "L4", "L5"])][
@@ -2138,9 +2246,11 @@ def prepare_scenario_plot_summaries(context):
         raise ValueError("Plot summaries require a positive simulation duration.")
     factor = 365 * 24 / hours
     summaries = {}
-    hubs = c.hub_stats[["hub_id", "available_chargers"]].copy()
-    summaries["grid_utilization"] = grid_utilization(c.energy_provision, hubs, hours,
+    summaries["grid_utilization"] = grid_utilization(c.energy_provision, hours,
         float(data.charging_power), float(data.truck_battery_capacity), mode)
+    graph = nx.read_graphml(data.network_data.paths["hub_network"])
+    related_hubs = {str(node["hub_id"]): node.get("related_hub") for _, node in graph.nodes(data=True)}
+    summaries["grid_connection_peaks"] = _grid_connection_peak_loads(c.energy_provision, related_hubs)
     summaries["route_distribution"] = route_distribution(hub_orders,
         [non_hub, postprocessing], data.network_id, factor)
     h2h = hub_orders.route_len_km.to_numpy(dtype=float)
@@ -2154,7 +2264,7 @@ def prepare_scenario_plot_summaries(context):
             h2h_distance_km=h2h, d2h_distance_km=d2h, d2d_distance_km=d2d)],
             max_length_km=maximum + 50).assign(max_route_length_km=maximum)
     if mode == "L4":
-        counts = _count_hub_arrivals(c.order_tracking, c.vehicle_tracking, hubs.hub_id, start, end)
+        counts = _count_hub_arrivals(c.order_tracking, c.vehicle_tracking, c.hub_stats.hub_id, start, end)
         transfers = c.empty_legs.set_index("hub_id")["cross_side_transfers"]
         counts["cross_side_transfers"] = counts.hub_id.map(transfers).fillna(0)
         summaries["arrivals"] = counts
@@ -2164,7 +2274,6 @@ def prepare_scenario_plot_summaries(context):
             flow_hubs.append(hub_counts.reset_index().assign(direction=direction))
         summaries["flow_regions"] = pd.concat(regions, ignore_index=True)
         summaries["flow_hubs"] = pd.concat(flow_hubs, ignore_index=True)
-        graph = nx.read_graphml(data.network_data.paths["hub_network"])
         summaries["matching_hubs"] = _regional_pickup_matching(c.order_tracking, hub_orders, graph, start, end)
         edges = _empty_h2h_edge_flows(c.vehicle_tracking, graph, start, end)
         edges["from_osm_id"] = edges.edge_key.map(lambda key: key[0])
@@ -2217,7 +2326,7 @@ def write_evaluation_summaries(summaries, scenario_ids, results_dir, *, detail_d
     results_dir.mkdir(parents=True, exist_ok=True)
     combined = {}
     names = [*PLOT_SUMMARY_FILES.values(), *ROUTE_LENGTH_METRICS, "hubs", "hub_stats", "arrivals", "flow_hubs", "matching_hubs",
-             "regions", "flow_regions", "edges", "matching_edges", "grid_evaluation"]
+             "regions", "flow_regions", "edges", "matching_edges", "grid_evaluation", "grid_connection_peaks"]
     for name in [*names, "parking_counts"]:
         frames = [summary[name] for summary in summaries if name in summary and not summary[name].empty]
         combined[name] = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["scenario_id"])
@@ -2276,6 +2385,7 @@ def _route_length_summary(summaries):
 
 def _write_flat_summaries(combined, scenario_ids, results_dir, detail_dir):
     hubs = combined["hubs"].reindex(columns=[*HUB_KEYS, "installed_chargers"])
+    hubs = _merge_summaries(hubs, combined["grid_connection_peaks"], HUB_KEYS, ["connection_peak_load_mw"])
     for name, columns in (("hub_stats", None), ("arrivals", ARRIVAL_COLUMNS), ("matching_hubs", MATCHING_COLUMNS)):
         hubs = _merge_summaries(hubs, combined[name], HUB_KEYS, columns)
     hubs = _add_direction_columns(hubs, combined["flow_hubs"], HUB_KEYS, HUB_FLOW_COLUMNS)
@@ -2389,23 +2499,24 @@ def read_plot_summaries(results_dir, scenario_ids):
     return tables
 
 
-def read_network_comparison_results(results_dir, scenario_ids):
+def read_network_comparison_results(results_dir, scenario_ids, *, hub_metric="installed_chargers"):
     tables = {}
     for filename, name, keys, metric in zip(
         NETWORK_SUMMARY_FILES, ("hubs", "regions", "edges"), (HUB_KEYS, REGION_KEYS, EDGE_KEYS),
-        ("installed_chargers", "orders_per_year", "daily_traversals"),
+        (hub_metric, "orders_per_year", "daily_traversals"),
     ):
         frame = _read_summary(results_dir, filename, scenario_ids, network_only=True)
         tables[name] = _select_summary(frame[frame.scenario_id.isin(scenario_ids)], keys, [metric])
     return tables
 
 
-def grid_utilization(energy_provision, hubs, hours, charging_power, battery, mode):
+def grid_utilization(energy_provision, hours, charging_power, battery, mode):
+    """Compare mean hub load with the sum of the individual observed hub peaks."""
     energy = pd.to_numeric(energy_provision.energy_charged_kwh, errors="coerce")
-    chargers = pd.to_numeric(hubs.available_chargers, errors="coerce")
-    capacity = float(chargers.sum()) * charging_power
-    if (np.isfinite(energy).all() and energy.ge(0).all() and np.isfinite(chargers).all()
-            and chargers.ge(0).all() and np.isfinite(capacity) and capacity > 0 and np.isfinite(hours) and hours > 0
+    power = pd.to_numeric(energy_provision.power_kw, errors="coerce")
+    capacity = float(power.groupby(energy_provision.hub_id).max().sum())
+    if (np.isfinite(energy).all() and energy.ge(0).all() and np.isfinite(power).all()
+            and power.ge(0).all() and np.isfinite(capacity) and capacity > 0 and np.isfinite(hours) and hours > 0
             and np.isfinite(battery) and battery > 0 and charging_power > 0):
         return pd.DataFrame([dict(
             automation_mode=mode, charging_power=charging_power,
@@ -2458,7 +2569,6 @@ def marginal_battery_scenarios(evaluation, long_haul=None, *, input_dir, output_
         return min(part / whole, 1.)
 
     records = []
-    mileage = get_annual_mileage()
     for full in full_runs.itertuples(index=False):
         demand = full
         regional, direct = full.d2h_distance_km, full.d2d_distance_km
@@ -2484,7 +2594,7 @@ def marginal_battery_scenarios(evaluation, long_haul=None, *, input_dir, output_
             private *= fraction(regional + direct, full.d2h_distance_km + full.d2d_distance_km)
             # Same basis as the long-haul evaluation: available inventory times linehaul share.
             hub_fleet = math.ceil(full.num_available_h2h_trucks * hub_share) if hub else 0
-        fleet = hub_fleet + math.ceil(regional / mileage) + math.ceil(direct / mileage)
+        fleet = hub_fleet + math.ceil(regional / REGIONAL_MILEAGE) + math.ceil(direct / AVERAGE_MILEAGE)
         records.append(dict(scenario_id=full.scenario_id, opt_scenario=True, automation_mode=full.automation_mode,
                             charging_power=full.charging_power, min_soc=full.min_soc, reference_year=full.reference_year,
                             include_transit_traffic=full.include_transit_traffic,
@@ -2502,6 +2612,7 @@ def marginal_battery_scenarios(evaluation, long_haul=None, *, input_dir, output_
         private_price = get_cost_params(reference_year)["energy_private"][1]
         charged_energy = quantities["publicly_charged_energy_kwh"] + quantities["privately_charged_energy_kwh"]
         quantities["total_opex"] = costs["total_opex"] - costs["total_energy_costs"] + charged_energy * private_price
+    quantities["opex_without_system_delay"] = quantities["total_opex"] - costs["system_delay_costs"]
     return quantities
 
 

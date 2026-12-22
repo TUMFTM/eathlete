@@ -1,8 +1,8 @@
 from eathlete.utils.access import get_osmnx_graph, get_scenario_data
 from eathlete.utils.sql import query_df_from_db, push_df_to_db, run_sql_statement, db_transaction
-from eathlete.preprocessing.config import DOD_OFF_HIGHWAY, LEN_DRIVING_STINT, SOC_BUFFER
+from eathlete.preprocessing.config import HUB_SOC_BUFFER, LEN_DRIVING_STINT, SOC_BUFFER
 from eathlete.utils.schemas import ScenarioData
-from eathlete.utils.parameterization import get_required_total_break_time, get_break_duration
+from eathlete.utils.parameterization import get_break_duration
 
 import pandas as pd
 from pathlib import Path
@@ -93,7 +93,7 @@ class SwapGenerator:
             for key, edge_data in self.hub_network[u][v].items():
                 remaining_battery_capacity -= edge_data[f"energy_consumption_{modality}"]
                 travel_time += edge_data["travel_time"]
-                if remaining_battery_capacity <= (battery_capacity * SOC_BUFFER):
+                if remaining_battery_capacity <= (battery_capacity * HUB_SOC_BUFFER):
                     remaining_energy = remaining_battery_capacity + edge_data[f"energy_consumption_{modality}"]
                     energy_consumed = battery_capacity - remaining_energy
                     swap_soc = remaining_energy / battery_capacity
@@ -113,6 +113,11 @@ class SwapGenerator:
             swaps = None
 
         return swaps
+
+
+def _charging_energy(capacity: float, remaining_energy: float, next_leg_energy: float) -> float:
+    target_energy = min(capacity, next_leg_energy + capacity * SOC_BUFFER)
+    return max(0.0, target_energy - remaining_energy)
 
 
 class ChargingStopGenerator:
@@ -188,98 +193,118 @@ class ChargingStopGenerator:
                 ))
         return route_edges
 
+    def _plan_off_highway_stops(self, break_type, travel_time, energy_demand, remaining_energy,
+                                stint_duration, num_breaks, *, manual):
+        """Calculate charging stops before or after highway driving from section totals."""
+        capacity = self.truck_battery_capacity
+        reserve = capacity * SOC_BUFFER
+        remaining_fraction = 1.0
+        energy_charged = stop_duration = 0.0
+        stops_taken = 0
+
+        while remaining_fraction > 0:
+            # Distribute energy demand over driving time using the section totals.
+            # Stop at the recharge threshold or when the next driver break is due.
+            charge_at = (max(0.0, remaining_energy - reserve) / energy_demand
+                         if energy_demand > 0 else float("inf"))
+            break_at = (max(0.0, LEN_DRIVING_STINT - stint_duration) / travel_time
+                        if manual and travel_time > 0 else float("inf"))
+            driven = min(charge_at, break_at)
+            # Reaching the section boundary does not itself require a stop.
+            if remaining_fraction <= driven + 1e-12:
+                remaining_energy -= remaining_fraction * energy_demand
+                stint_duration += remaining_fraction * travel_time
+                break
+            remaining_energy -= driven * energy_demand
+
+            # Recharge to full at the threshold. A driver break alone adds no energy.
+            charge = 0.0
+            if charge_at <= break_at + 1e-12:
+                charge = capacity - remaining_energy
+                remaining_energy = capacity
+            break_duration = get_break_duration(num_breaks + stops_taken) if manual else 0
+            # Charging and the driver's break happen at the same time.
+            stop_duration += max(break_duration, charge / self.charging_power * 3600)
+            energy_charged += charge
+            stops_taken += 1
+            stint_duration = 0.0
+            remaining_fraction -= driven
+
+        if not stops_taken:
+            return None, remaining_energy, stint_duration
+        stop = {
+            "break_type": break_type,
+            "energy_charged": energy_charged,
+            "num_breaks_taken": stops_taken,
+            "charging_duration": energy_charged / self.charging_power * 3600,
+            "stop_duration": stop_duration,
+        }
+        return stop, remaining_energy, stint_duration
+
     def _calc_route_charging_stops(self, route_data: dict, route_edges: list,
                                    loading_modality: str, driving_modality: str):
         # track charging stops on and off highway
         route_charging_stops = []
         get_break_duration_fn = get_break_duration
-        get_required_total_break_time_fn = get_required_total_break_time
         energy_index = 3 if loading_modality == "loaded" else 4
+        capacity = self.truck_battery_capacity
+        manual = driving_modality == "manual"
 
-        # calculate pre-highway charging
-        # simplifying assumption: before entering and after leaving the highway, trucks are always charged from DOD% SoC to 100% SoC
-        adjusted_battery_capacity = (1 - DOD_OFF_HIGHWAY) * self.truck_battery_capacity
-
-        # get the energy required to arrive at the highway
-        energy_consumption_first_leg = route_data[f"ec_first_leg_{loading_modality}_kwh"]
-        consumed_battery_loads = int(energy_consumption_first_leg / adjusted_battery_capacity)
-
-        # get number of required driver breaks
+        # Pre-highway charging stops
+        # Start full and carry the remaining energy and driving time into the highway.
         travel_time = route_data["travel_time_first_leg"]
-        if driving_modality == "manual":
-            required_driver_breaks = int(travel_time / LEN_DRIVING_STINT)
-        elif driving_modality == "automatic":
-            required_driver_breaks = 0
-        else:
-            raise NotImplementedError
-
-        # assumption: max break number determines stops alone
-        num_breaks = max(required_driver_breaks, consumed_battery_loads)
-        if required_driver_breaks > consumed_battery_loads:
-            stint_duration = travel_time % LEN_DRIVING_STINT
-            percentage_travelled = (travel_time - stint_duration) / travel_time
-            consumed_energy_stint = (1 - percentage_travelled) * energy_consumption_first_leg
-        else:
-            consumed_energy_stint = energy_consumption_first_leg % adjusted_battery_capacity
-            percentage_travelled = (energy_consumption_first_leg - consumed_energy_stint) / energy_consumption_first_leg if energy_consumption_first_leg != 0 else 0
-            stint_duration = (1 - percentage_travelled) * travel_time
-
-        # add taken breaks to charging stops list
-        if num_breaks > 0:
-            energy_charged = percentage_travelled * energy_consumption_first_leg
-            charging_duration = energy_charged / self.charging_power * 3600
-            break_time = get_required_total_break_time_fn(num_breaks)
-            if driving_modality == "manual":
-                idle_time = max(break_time, charging_duration)
-            else:
-                idle_time = charging_duration
-            route_charging_stops.append({
-                "break_type": "before_highway",
-                "energy_charged": energy_charged,
-                "num_breaks_taken": num_breaks,
-                "charging_duration": charging_duration,
-                "stop_duration": idle_time,
-            })
-        else:
-            idle_time = 0
+        before_highway, remaining_energy, stint_duration = self._plan_off_highway_stops(
+            "before_highway", travel_time, route_data[f"ec_first_leg_{loading_modality}_kwh"],
+            capacity, 0, 0, manual=manual,
+        )
+        num_breaks = 0
+        current_travel_time = travel_time
+        if before_highway:
+            route_charging_stops.append(before_highway)
+            num_breaks = before_highway["num_breaks_taken"]
+            current_travel_time += before_highway["stop_duration"]
 
         # calculate on-highway charging points
-        current_travel_time = travel_time + idle_time
-        remaining_energy = self.truck_battery_capacity - consumed_energy_stint
+        adjusted_battery_capacity = (1 - SOC_BUFFER) * capacity
         remaining_distance_to_destination = route_data["len_last_leg"] + sum(edge[5] for edge in route_edges)
         remaining_travel_time_to_destination = route_data["travel_time_last_leg"] + sum(edge[2] for edge in route_edges)
-        remaining_consumption_to_destination = (
-            route_data[f"ec_last_leg_{loading_modality}_kwh"]
-            + sum(edge[energy_index] for edge in route_edges)
-        )
+        post_highway_energy = route_data[f"ec_last_leg_{loading_modality}_kwh"]
+        remaining_consumption_to_destination = post_highway_energy + sum(edge[energy_index] for edge in route_edges)
+        stint_limit = LEN_DRIVING_STINT if manual else float("inf")
 
-        for edge in route_edges:
-            osm_id = edge[0]
-            hub_id = edge[1]
-            travel_time = edge[2]
+        def next_stop(start, available_energy, available_time):
+            leg_energy = leg_time = 0.0
+            for index in range(start, len(route_edges)):
+                edge = route_edges[index]
+                demand = leg_energy + edge[energy_index]
+                leg_time += edge[2]
+                if (leg_time > available_time
+                        or _charging_energy(capacity, available_energy, demand) > 1e-9
+                        or (index > start and demand > adjusted_battery_capacity + 1e-9)):
+                    return index, leg_energy
+                leg_energy = demand
+            return len(route_edges), leg_energy
+
+        stop_index, _ = next_stop(0, remaining_energy, stint_limit - stint_duration)
+        for index, edge in enumerate(route_edges):
+            osm_id, hub_id, travel_time = edge[:3]
             energy_cost = edge[energy_index]
-            # Check for violations *before* updating state
-            energy_violation = (remaining_energy - energy_cost) <= 0
-            stint_violation = (driving_modality == "manual" and stint_duration + travel_time >= LEN_DRIVING_STINT)
+            if energy_cost > capacity or travel_time > stint_limit:
+                raise ValueError(f"Route {route_data['route_id']} ({loading_modality}, {driving_modality}) "
+                                 f"cannot traverse the highway edge from {osm_id}.")
 
-            if energy_violation or stint_violation:
-                # Calculate charging and break requirements
-                energy_consumed = self.truck_battery_capacity - remaining_energy
-                charging_duration = (energy_consumed / self.charging_power) * 3600
-                break_duration = get_break_duration_fn(int(num_breaks))
-
-                if driving_modality == "manual":
-                    stop_duration = max(charging_duration, break_duration)
-                else:
-                    stop_duration = charging_duration
+            if index == stop_index:
+                stop_index, leg_energy = next_stop(index, capacity, stint_limit)
+                energy_consumed = _charging_energy(capacity, remaining_energy, leg_energy)
+                if energy_consumed <= 1e-9:
+                    energy_consumed = 0.0
+                charging_duration = energy_consumed / self.charging_power * 3600
+                break_duration = get_break_duration_fn(num_breaks) if manual else 0
+                stop_duration = max(charging_duration, break_duration)
                 departure_time = current_travel_time + stop_duration
+                break_type = "break required" if manual else "charging required"
 
-                if energy_violation:
-                    break_type = "charging required"
-                if stint_violation:
-                    break_type = "break required"
-
-                route_charging_stops.append({
+                stop = {
                     "break_type": break_type,
                     "osm_id": osm_id,
                     "hub_id": hub_id,
@@ -294,78 +319,35 @@ class ChargingStopGenerator:
                     "remaining_distance_to_destination": remaining_distance_to_destination,
                     "remaining_travel_time_to_destination": remaining_travel_time_to_destination,
                     "remaining_consumption_to_destination": remaining_consumption_to_destination,
-                })
+                    "remaining_highway_energy": remaining_consumption_to_destination - post_highway_energy,
+                }
+                if manual or energy_consumed:
+                    route_charging_stops.append(stop)
 
-                # Reset state: start fresh from the current node after the stop
-                remaining_energy = self.truck_battery_capacity - energy_cost
-                current_travel_time = departure_time + travel_time
-                stint_duration = travel_time
-                num_breaks += 1
-            else:
-                # Normal driving: update counters
-                remaining_energy -= energy_cost
-                stint_duration += travel_time
-                current_travel_time += travel_time
+                remaining_energy += energy_consumed
+                current_travel_time = departure_time
+                stint_duration = 0
+                num_breaks += int(manual)
+
+            remaining_energy -= energy_cost
+            stint_duration += travel_time
+            current_travel_time += travel_time
             remaining_distance_to_destination -= edge[5]
             remaining_travel_time_to_destination -= edge[2]
             remaining_consumption_to_destination -= edge[energy_index]
 
-        # determine charging stops after leaving the highway
-        # get energy consumption after last highway stop
-        energy_consumption_last_leg = route_data[f"ec_last_leg_{loading_modality}_kwh"]
+        # Post-highway charging stops
+        # Continue from the projected battery energy and driving time at the highway exit.
         travel_time_last_leg = route_data["travel_time_last_leg"]
-        consumption_until_highway_exit = self.truck_battery_capacity - remaining_energy
-        energy_consumption_after = energy_consumption_last_leg + consumption_until_highway_exit
-        # simplifying assumption: after leaving the highway, trucks are always charged from DOD% SoC to 100% SoC
-        consumed_battery_loads_after = int(energy_consumption_after / adjusted_battery_capacity)
+        after_highway, _, _ = self._plan_off_highway_stops(
+            "after_highway", travel_time_last_leg, post_highway_energy,
+            remaining_energy, stint_duration, num_breaks, manual=manual,
+        )
+        if after_highway:
+            route_charging_stops.append(after_highway)
+            current_travel_time += after_highway["stop_duration"]
 
-        # get number of required driver breaks after the last stop on the highway
-        travel_time_after_last_highway_stop = stint_duration + travel_time_last_leg
-        if driving_modality == "manual":
-            required_driver_breaks_after = int(travel_time_after_last_highway_stop / LEN_DRIVING_STINT)
-        elif driving_modality == "automatic":
-            required_driver_breaks_after = 0
-        else:
-            raise NotImplementedError
-
-        # assumption: max break number determines stops alone
-        num_breaks_after = max(required_driver_breaks_after, consumed_battery_loads_after)
-        if required_driver_breaks_after > consumed_battery_loads_after:
-            # get the travel time after the last stop on the last leg
-            travel_time_after_last_stop = travel_time_after_last_highway_stop % LEN_DRIVING_STINT
-            percentage_after_last_stop = travel_time_after_last_stop / travel_time_after_last_highway_stop
-            # get the energy that is consumed between the last highway stop and the last overall charging stop
-            energy_charged_after = (1 - percentage_after_last_stop) * energy_consumption_after
-        else:
-            energy_charged_after = num_breaks_after * adjusted_battery_capacity
-
-        break_duration_after = 0
-        for break_after in range(num_breaks_after):
-            break_duration_after += get_break_duration_fn(num_breaks)
-            num_breaks += 1
-
-        if num_breaks_after > 0:
-            charging_duration_after = energy_charged_after / self.charging_power * 3600
-            if driving_modality == "manual":
-                idle_time = max(charging_duration_after, break_duration_after)
-            else:
-                idle_time = charging_duration_after
-            route_charging_stops.append({
-                "break_type": "after_highway",
-                "energy_charged": energy_charged_after,
-                "num_breaks_taken": num_breaks_after,
-                "charging_duration": charging_duration_after,
-                "stop_duration": idle_time,
-            })
-            total_travel_time = current_travel_time + idle_time + travel_time_last_leg
-        else:
-            total_travel_time = current_travel_time + travel_time_last_leg
-
-        # return None if no charging stops are required
-        if len(route_charging_stops) == 0:
-            route_charging_stops = None
-
-        return {"stops": route_charging_stops, "travel_time": total_travel_time}
+        return {"stops": route_charging_stops or None, "travel_time": current_travel_time + travel_time_last_leg}
 
 
 

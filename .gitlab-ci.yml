@@ -9,7 +9,7 @@ stages:
 
 variables:
   # PARAM MODIFICATION HERE
-  SCENARIO_SELECTION: "calibration"  # testing, calibration, evaluation, or one scenario id
+  SCENARIO_SELECTION: "evaluation"  # testing, calibration, evaluation, or one scenario id
   # RERUN selects the starting point of the pipeline (see eathlete/fleet_simulation/rerun.py).
   # Shared graph, truncation, and order processing run in separate serial stages; scenario-specific DB data and input files
   # are generated later inside the parallel optimize jobs:
@@ -19,7 +19,7 @@ variables:
   #   scenarios    - reuse graph/shared data; regenerate scenario DB data and input files
   #   evaluation   - skip preprocessing/optimize; only rerun evaluate + plot
   #   plotting     - skip preprocessing/optimize/evaluate; only rerun plot
-  RERUN: "scenarios"
+  RERUN: "plotting"
   PLOT_EXPORT_FORMAT: "both"  # png, pdf, or both
   RESOURCE_TRACKING: "false"  # collect CPU/RAM and SMB/DB traffic/timing reports as job artifacts
   RESOURCE_SAMPLE_INTERVAL_SECONDS: "5"

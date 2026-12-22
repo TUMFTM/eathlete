@@ -139,35 +139,37 @@ def add_non_hub_order(plan, plan_data, sim_start_date, timestep_size):
     start_time = plan_data["sim_start_timestamp"].replace(second=0, microsecond=0) + timedelta(minutes=1)
     start_time_matsim = timestamp_to_matsim_time(start_time, sim_start_date)
 
-    charge_time_extension = timestep_size  # MATSim only charges between the given timestamps, to charge enough on more timestep is required
-
-    standard_charging_interaction_time = (
-            timestep_size +  # leave spawn link (always one ts)
-            AUX_LINK_TRAVEL_TIME + CHARGER_PLUGGING_DURATION +  # hub arrival, drive to charger and plug
-            AUX_LINK_TRAVEL_TIME + 2 * timestep_size + charge_time_extension +  # time if vehicle drive on completion link afterwards
-            0) # FUMMELFAKTOR
-
-    intermediate_charging_interaction_time = (AUX_LINK_TRAVEL_TIME + CHARGER_PLUGGING_DURATION +  # hub arrival, drive to charger and plug
-                                              AUX_LINK_TRAVEL_TIME + 2 * timestep_size + charge_time_extension +  # leave hub to highway
-                                              3 * timestep_size)  # FUMMELFAKTOR
-
     relevant_charging_stops = [stop for stop in plan_data["stops"] if
-                               stop.get("break_type") in ["charging required", "break required"]]
+                               stop["break_type"] in {"charging required", "break required"}]
     num_intermediate_stops = len(relevant_charging_stops) - 1
-    charging_interaction_time = (
-            standard_charging_interaction_time + (num_intermediate_stops * intermediate_charging_interaction_time))
+    connection_time = (2 * AUX_LINK_TRAVEL_TIME + 3 * timestep_size
+                       + num_intermediate_stops * (2 * AUX_LINK_TRAVEL_TIME + 5 * timestep_size))
 
     # Highway entry includes first-leg driving and all pre-highway stops.
     # Subtract that elapsed time before applying XML departure rounding.
     pre_simulation_seconds = (
         plan_data["sim_start_timestamp"] - plan_data["timestamp"]
     ).total_seconds()
+
+    stop_times = []
+    stop_time_adjustment = 0
+    for charging_stop in relevant_charging_stops:
+        stop_duration = round_to_timestep_seconds(charging_stop["stop_duration"], timestep_size)
+        needs_plugging = charging_stop["charging_duration"] > 0
+        if needs_plugging:
+            # MATSim charges between the start and end timestamps.
+            charge_duration = round_to_timestep_seconds(charging_stop["charging_duration"], timestep_size)
+            stop_duration = max(stop_duration, charge_duration + timestep_size)
+            stop_time_adjustment += round_to_timestep_seconds(CHARGER_PLUGGING_DURATION, timestep_size)
+        stop_times.append((needs_plugging, stop_duration))
+        stop_time_adjustment += stop_duration - charging_stop["stop_duration"]
+
     simulated_route_time = round_to_timestep_seconds(
-        plan_data["travel_time"] - pre_simulation_seconds,
+        plan_data["travel_time"] - pre_simulation_seconds + stop_time_adjustment,
         timestep_size,
     )
 
-    earliest_arrival_time = start_time + timedelta(seconds=(simulated_route_time + charging_interaction_time))
+    earliest_arrival_time = start_time + timedelta(seconds=(simulated_route_time + connection_time))
     min_route_eta = plan_data["timestamp"] + timedelta(seconds=plan_data["travel_time_route"])
     min_route_eta = round_timestamp_up_to_timestep(min_route_eta, sim_start_date, timestep_size)
     earliest_arrival_time_matsim = timestamp_to_matsim_time(earliest_arrival_time, sim_start_date)
@@ -176,19 +178,16 @@ def add_non_hub_order(plan, plan_data, sim_start_date, timestep_size):
                                        "link": f"{plan_data["sim_start_hub_id"]}-coupling",
                                        "end_time": start_time_matsim
                                        })
-
     ET.SubElement(plan, "leg", attrib={"mode": "car"})
 
-    for charging_stop in relevant_charging_stops:
-        stop_duration = round_to_timestep_seconds(charging_stop["stop_duration"], timestep_size)
-        ET.SubElement(plan, "act", attrib={"type": "charger_plugging",  # during waiting the vehicle can charge
-                                           "link": f"{charging_stop["hub_id"]}-decoupling_charging_parking",
-                                           "max_dur": seconds_to_matsim_duration(CHARGER_PLUGGING_DURATION)})
-        # Include one extra timestep because MATSim charges only between start and end.
-        ET.SubElement(plan, "act", attrib={"type": "wait_for_charge",  # during waiting the vehicle can charge
-                                           "link": f"{charging_stop["hub_id"]}-decoupling_charging_parking",
-                                           "max_dur": seconds_to_matsim_duration(stop_duration + charge_time_extension)})
-        ET.SubElement(plan, "leg", attrib={"mode": "car"})
+    for charging_stop, (needs_plugging, stop_duration) in zip(relevant_charging_stops, stop_times):
+        charger_link = f"{charging_stop['hub_id']}-decoupling_charging_parking"
+        if needs_plugging:
+            ET.SubElement(plan, "act", type="charger_plugging", link=charger_link,
+                          max_dur=seconds_to_matsim_duration(CHARGER_PLUGGING_DURATION))
+        ET.SubElement(plan, "act", type="wait_for_charge", link=charger_link,
+                      max_dur=seconds_to_matsim_duration(stop_duration))
+        ET.SubElement(plan, "leg", mode="car")
 
     # Keep the vehicle in the plan until the estimated arrival after the final charge.
     last_charging_stop = relevant_charging_stops[-1]

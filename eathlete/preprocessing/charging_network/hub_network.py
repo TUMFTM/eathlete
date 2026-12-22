@@ -1,5 +1,5 @@
 from eathlete.filepaths_config import CACHE
-from eathlete.preprocessing.config import GEODETIC_SYSTEM, CONTROL_NODE, SOC_BUFFER
+from eathlete.preprocessing.config import GEODETIC_SYSTEM, CONTROL_NODE, HUB_SOC_BUFFER
 from eathlete.preprocessing.parser.parser_01_nuts_geodata import read_in_01_nuts_geodata
 from eathlete.preprocessing.charging_network.highway_network import HighwayNetworkGenerator
 from eathlete.utils.access import get_osmnx_graph, get_network_data, get_location_config_data
@@ -316,7 +316,7 @@ class HubNetworkGenerator:
 
             # min battery capacity of network config is upper bound for energy consumption on edges
             # add a SoC buffer to avoid infeasible route due too small numeric deviations later
-            eff_max_link_consumption = float(self.network_data.min_battery_capacity) * (1 - SOC_BUFFER)
+            eff_max_link_consumption = float(self.network_data.min_battery_capacity) * (1 - HUB_SOC_BUFFER)
 
             if energy_consumption_loaded < eff_max_link_consumption:
                 G.add_edge(origin_id,

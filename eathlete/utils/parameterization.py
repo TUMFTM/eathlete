@@ -159,11 +159,6 @@ def get_delay_costs(reference_year: int):
     return {"system_delay_costs": vot, "operational_delay_costs": vor}
 
 
-def get_annual_mileage():
-    annual_mileage = 127600  # [km/vehicle]  source: https://www.cnr.fr/en/country/germany
-    return annual_mileage
-
-
 def get_inflation_factor(base_year, target_year):
     """
     Calculate the price adjustment using German consumer price indices.

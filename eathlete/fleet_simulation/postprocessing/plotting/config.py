@@ -4,14 +4,6 @@
 PLOT_FONT_FAMILY = "cmr10"
 PUBLICATION_DPI = 500
 
-# Manual publication adjustments applied after automatic grid-utilization labeling.
-GRID_UTILIZATION_LABEL_POSITIONS = {
-    "L5: 1000 kWh": {"x": 1.3},
-    "L5: 600 kWh": {"dx": -0.3},
-    "L5: 400 kWh": {"at_network_capacity": True},
-    "L0: 400 kWh battery\n200 kW charging": {"dy": -3.0},
-}
-
 # Standard description size for axes, shared figure axes, and colorbars.
 AXIS_LABEL_FONT_SIZE = 12
 TICK_LABEL_FONT_SIZE = 10

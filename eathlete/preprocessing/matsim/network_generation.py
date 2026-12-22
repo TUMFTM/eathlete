@@ -139,13 +139,13 @@ def generate_network_xml(scenario_data: ScenarioData, default_lanes=3):
                               "energy_consumption_unloaded": f"{energy_consumption_unloaded}"}
         add_link(links_elem, coupling_link_dict)
 
-        # add link for manual order completion
+        # The completion link adds time only. The order supplies the final charging target.
         order_completion_id = f'{hub_id}-order_completion_link'
         order_completion_dict = {"link_id": order_completion_id, "start_node": f"{hub_id}",
                                  "end_node": f'{hub_id}-order_completion', "length": aux_link_len, "freespeed": "1",
                                  "capacity": aux_link_capacity, "permlanes": "1", "modes": 'car',
-                                 "energy_consumption_loaded": f"{scenario_data.truck_battery_capacity * 0.99 * FACTOR_KWH_TO_JOULE}",  # enforce charging before
-                                 "energy_consumption_unloaded": f"{scenario_data.truck_battery_capacity * 0.99 * FACTOR_KWH_TO_JOULE}"}
+                                 "energy_consumption_loaded": energy_consumption_loaded,
+                                 "energy_consumption_unloaded": energy_consumption_unloaded}
         add_link(links_elem, order_completion_dict)
 
         # add link for manual order completion - dummy return since graph must be fully connected

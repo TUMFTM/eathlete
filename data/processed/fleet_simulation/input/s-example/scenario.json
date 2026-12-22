@@ -7,7 +7,7 @@
   "share_hub_based": 0.4,
   "truck_battery_capacity": 400,
   "charging_power_kw": 400,
-  "min_soc": 0.5,
+  "min_soc": 0.8,
   "baseline_fleet_size": 25,
   "opt_chargers_factor": 1.0,
   "opt_vehicles_factor": 1.0,

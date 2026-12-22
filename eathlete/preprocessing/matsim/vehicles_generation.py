@@ -88,7 +88,7 @@ def add_vehicle_type(root, type_name, battery_capacity, truck_len, truck_width, 
     return vehicle_type
 
 
-def generate_evehicles_xml(scenario_data):
+def generate_evehicles_xml(scenario_data, *, include_completion_energy: bool = False):
     # set params
     """Write electric vehicle definitions for MATSim."""
     num_h2h_trucks = scenario_data.fleet_simulation_params["num_autonomous_trucks"]
@@ -159,10 +159,18 @@ def generate_evehicles_xml(scenario_data):
         vehicle = ET.SubElement(root, "vehicle",
                                 attrib={"id": truck_id,
                                         "type": f"{order["transport_type"]}_truck_{loading_type}_{battery_capacity}"})
-        attribute = ET.SubElement(ET.SubElement(vehicle, "attributes"), "attribute")
+        attributes = ET.SubElement(vehicle, "attributes")
+        attribute = ET.SubElement(attributes, "attribute")
         attribute.set("name", "initialSoc")
         attribute.set("class", "java.lang.Double")
         attribute.text = str(initial_soc)
+        if include_completion_energy:
+            last_stop = next(
+                stop for stop in reversed(order["stops"])
+                if stop["break_type"] in {"charging required", "break required"}
+            )
+            ET.SubElement(attributes, "attribute", name="completionHighwayEnergyKwh",
+                          attrib={"class": "java.lang.Double"}).text = str(last_stop["remaining_highway_energy"])
 
     # store vehicle IDs on disk
     vehicles_df = pd.DataFrame(vehicles, columns=["vehicle_id", "initial_soc"])
